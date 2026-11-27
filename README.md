@@ -11,6 +11,9 @@ uv sync
 uv run stonks serve          # gera data.json, abre http://127.0.0.1:8787
 ```
 
+A raiz abre uma página inicial que resume o painel; o logo no topo volta para ela e as
+abas levam direto a cada seção.
+
 Outros comandos:
 
 ```bash
@@ -35,9 +38,27 @@ BTCUSDT,crypto,0.045,52000,USDT
 USDT,cash,1200,1.00,USDT
 ```
 
+O arquivo é local e está no `.gitignore`. Copie o exemplo versionado para começar:
+
+```bash
+cp data/portfolio.example.csv data/portfolio.csv
+```
+
+Sem o arquivo, o painel usa `data/portfolio.example.csv`.
+
 `class` ∈ `acao`, `etf`, `crypto`, `cash`. Preços em `USDT` são convertidos para BRL pelo
 PTAX do dia; o custo em reais de cripto usa o PTAX atual (simplificação — o ideal é a taxa
-da data da compra). Edite o arquivo e rode `build` (ou use `serve --watch`).
+da data da compra).
+
+## Aba Dados
+
+A aba **Dados** é só o editor da carteira: você adiciona, edita e remove posições na tabela e
+salva. As linhas ficam no `localStorage` deste navegador; o painel recalcula na hora via
+servidor local (`serve`). `data/portfolio.csv` serve de carga inicial e continua sendo usado
+pelo `build` da linha de comando — o editor não grava no arquivo.
+
+A validação é feita pelo servidor: ticker, classe e moeda válidos, quantidade e preço médio
+não negativos e sem tickers repetidos.
 
 ## Universo do scanner
 
@@ -96,7 +117,7 @@ src/stonks/
 web/
   index.html, theme.css, app.js, vendor/echarts.min.js
 data/
-  portfolio.csv, universe.csv, cache/
+  portfolio.example.csv, universe.csv, cache/
 ```
 
 Nada aqui é recomendação de investimento.

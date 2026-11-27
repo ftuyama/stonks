@@ -16,10 +16,10 @@ def load_universe() -> list[dict]:
         return [{"ticker": r["ticker"], "class": r["class"], "name": r["name"]} for r in csv.DictReader(fh)]
 
 
-def build(source: str = "mock") -> dict:
+def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
     load_env()
     universe = load_universe()
-    positions = portfolio.load_positions()
+    positions = portfolio.load_positions() if positions is None else positions
     meta = sources.meta(source)
 
     tickers: list[str] = []
@@ -76,10 +76,8 @@ def build(source: str = "mock") -> dict:
             "reason": "A conta Binance é lida apenas no modo ao vivo (--live).",
         }
     )
-    detail_tickers = [p["ticker"] for p in positions if p["class"] != "cash"]
-
     assets = {}
-    for t in detail_tickers:
+    for t in tickers:
         df = frames[t]
         fund = funds.get(t)
         m = analytics.metrics(df)
@@ -117,7 +115,11 @@ def build(source: str = "mock") -> dict:
             "price": m["price"],
             "currency": "US$" if sources.is_crypto(t) else "R$",
             "day_change": m["day_change"],
+            "ret_7d": m["ret_7d"],
             "ret_30d": m["ret_30d"],
+            "ret_90d": m["ret_90d"],
+            "ret_365d": m["ret_365d"],
+            "spark": market[t]["spark"],
             "trend": m["trend"],
             "rsi": m["rsi"],
             "vol90": m["vol90"],

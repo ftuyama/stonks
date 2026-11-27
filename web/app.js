@@ -1,6 +1,8 @@
 /* Stonks — painel local. Sem framework: estado + render + ECharts. */
 
 const $ = (sel) => document.querySelector(sel);
+const esc = (v) =>
+  String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const nf = (v, d = 2) =>
   Number(v).toLocaleString("pt-BR", { minimumFractionDigits: d, maximumFractionDigits: d });
 const brl = (v) => "R$ " + nf(v);
@@ -14,19 +16,45 @@ const FNG_LABEL = {
   "Extreme Greed": "ganância extrema",
 };
 const PALETTE = ["#7dd3fc", "#34d399", "#fbbf24", "#a78bfa", "#f87171", "#94a3b8"];
+// Janelas do gráfico de preço, em dias corridos a partir do último candle.
+const PERIOD_DAYS = { "1m": 30, "3m": 91, "6m": 182, "1y": 365, all: 0 };
+// Colunas de retorno do scanner.
+const SCAN_RETURNS = [
+  ["day_change", "1D"],
+  ["ret_7d", "7D"],
+  ["ret_30d", "30D"],
+];
+const VIEWS = ["home", "carteira", "binance", "ativos", "scanner", "dados"];
+const POS_CLASSES = ["acao", "etf", "crypto", "cash"];
+const POS_CURRENCIES = ["BRL", "USDT"];
+const POS_STORAGE = "stonks.portfolio.v1";
 
 const state = {
   data: null,
-  view: "carteira",
+  view: "home",
   asset: null,
+  range: "6M",
   breakdown: "classe",
   binance: { hideDust: true },
   sort: { key: "score", dir: -1 },
-  filter: { q: "", klass: "all", above200: false },
+  filter: { q: "", klass: "all", above200: false, trend: "all", minScore: 0 },
+  combo: { open: false, active: 0, query: "" },
+  period: "6m",
+  dados: {
+    rows: [],
+    available: true,
+    busy: false,
+    dirty: false,
+    local: false,
+    message: "",
+    error: "",
+  },
 };
 
 let chartInstance = null;
 let breakdownChart = null;
+let binanceChart = null;
+let scanCount = 0;
 
 /* ---------- utils ---------- */
 
@@ -43,6 +71,10 @@ const pctArrow = (v, d = 2) =>
 const brlArrow = (v, d = 2) =>
   `<span class="${signCls(v)}">${arrow(v)} ${signedBrl(v, d)}</span>`;
 const tip = (text) => `<span class="q" data-tip="${text}" tabindex="0">?</span>`;
+const statTile = (label, value, klass = "", help = "") =>
+  `<div class="stat"><div class="label">${label}${help ? tip(help) : ""}</div><b class="${klass}">${value}</b></div>`;
+const ringColor = (v) => (v >= 70 ? "#34d399" : v < 40 ? "#f87171" : "#7dd3fc");
+const scoreBand = (v) => (v >= 70 ? "high" : v >= 45 ? "mid" : "low");
 
 function hue(value) {
   let h = 0;
@@ -124,20 +156,54 @@ function renderMeta(d) {
     day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit",
   });
   $("#meta").innerHTML = [
-    when,
-    `PTAX ${nf(d.meta.ptax, 3)}`,
-    `F&G ${d.meta.fear_greed} · ${FNG_LABEL[d.meta.fear_greed_label] || d.meta.fear_greed_label}`,
-    `Selic ${nf(d.meta.selic, 1)}%`,
-    `${d.meta.universe} ativos monitorados`,
-  ].map((t) => `<span>${t}</span>`).join("");
+    `<span class="status-item"><span class="live-dot"></span>Atualizado ${when}</span>`,
+    `<span class="status-item"><b>Dólar PTAX</b> ${nf(d.meta.ptax, 3)}${tip("Cotação oficial do dólar usada para converter os ativos em dólar para reais.")}</span>`,
+    `<span class="status-item"><b>Medo/Ganância</b> ${d.meta.fear_greed} · ${FNG_LABEL[d.meta.fear_greed_label] || d.meta.fear_greed_label}${tip("Índice Fear & Greed do mercado cripto, de 0 a 100: valores baixos indicam medo e valores altos, ganância.")}</span>`,
+    `<span class="status-item"><b>Selic</b> ${nf(d.meta.selic, 1)}%</span>`,
+    `<span class="status-item"><b>${d.meta.universe}</b> ativos monitorados</span>`,
+  ].join("");
 
   $("#generated").textContent = "gerado em " + when;
 
-  if (d.meta.notices.length) {
-    const notice = $("#notice");
-    notice.hidden = false;
-    notice.textContent = d.meta.notices.join(" ");
+  const notice = $("#notice");
+  notice.hidden = !d.meta.notices.length;
+  if (d.meta.notices.length) notice.textContent = d.meta.notices.join(" ");
+}
+
+/* ---------- homepage ---------- */
+
+function renderHome(d) {
+  const stats = $("#home-stats");
+  if (stats) {
+    const t = d.portfolio.totals;
+    stats.innerHTML = `
+      <div class="home-stat"><span>Patrimônio</span><b>${brl(t.value_brl)}</b></div>
+      <div class="home-stat"><span>Resultado</span><b class="${signCls(t.pnl_pct)}">${pct(t.pnl_pct)}</b></div>
+      <div class="home-stat"><span>Ativos monitorados</span><b>${d.meta.universe}</b></div>
+    `;
   }
+
+  const preview = $("#home-preview");
+  if (!preview) return;
+  const r = d.portfolio.risk || {};
+  const top = (d.scan || []).slice(0, 4);
+  const risk = (v, digits) => (v == null ? "—" : nf(v, digits) + "%");
+  preview.innerHTML = `
+    <div class="preview-title"><span class="label">Scanner</span><span class="faint">score 0–100</span></div>
+    ${top.map((a) => `
+      <div class="preview-row">
+        <span>${esc(a.ticker)}</span>
+        <span class="preview-track"><i style="width:${Math.max(2, Math.min(100, a.score))}%;background:${ringColor(a.score)}"></i></span>
+        <b>${Math.round(a.score)}</b>
+      </div>
+    `).join("")}
+    <div class="preview-divider"></div>
+    <div class="preview-risk">
+      <div><span>Vol. anual</span><b>${risk(r.vol_annual, 1)}</b></div>
+      <div><span>VaR 95% 1d</span><b>${risk(r.var95_1d_pct == null ? null : Math.abs(r.var95_1d_pct), 2)}</b></div>
+      <div><span>Queda máxima</span><b>${risk(r.max_drawdown == null ? null : Math.abs(r.max_drawdown), 1)}</b></div>
+    </div>
+  `;
 }
 
 /* ---------- hero ---------- */
@@ -146,17 +212,26 @@ function renderHero(d) {
   const t = d.portfolio.totals;
   const r = d.portfolio.risk;
   $("#hero").innerHTML = `
-    <div>
-      <div class="label">Patrimônio ${tip("Valor de mercado atual de todas as posições, convertido para reais pelo PTAX.")}</div>
+    <div class="hero-main">
+      <div class="label">Patrimônio total ${tip("Valor de mercado atual de todas as posições, convertido para reais pelo PTAX.")}</div>
       <div class="value">${brl(t.value_brl)}</div>
-      <div class="sub">
-        <span class="${signCls(t.pnl_brl)}">${arrow(t.pnl_brl)} ${signedBrl(t.pnl_brl)} (${pct(t.pnl_pct)})</span>
-        desde o custo · <span class="${signCls(t.day_pnl_brl)}">hoje ${arrow(t.day_pnl_brl)} ${signedBrl(t.day_pnl_brl)}</span>
+      <div class="hero-delta">
+        <div class="delta-row">
+          <span class="delta-pill ${signCls(t.pnl_brl)}">${arrow(t.pnl_brl)} ${signedBrl(t.pnl_brl)} <em>${pct(t.pnl_pct)}</em></span>
+          <span class="faint">desde o custo</span>
+        </div>
+        <div class="delta-row">
+          <span class="delta-pill ${signCls(t.day_pnl_brl)}">${arrow(t.day_pnl_brl)} ${signedBrl(t.day_pnl_brl)}</span>
+          <span class="faint">hoje</span>
+        </div>
       </div>
     </div>
-    <div class="hero-stat"><div class="label">Hoje ${tip("Variação de valor desde o fechamento anterior, em reais.")}</div><b class="${signCls(t.day_pnl_brl)}">${arrow(t.day_pnl_brl)} ${signedBrl(t.day_pnl_brl)}</b></div>
-    <div class="hero-stat"><div class="label">Vol anual ${tip("Volatilidade dos retornos diários anualizada (252 pregões). Mede o quanto o patrimônio oscila.")}</div><b>${nf(r.vol_annual, 1)}%</b></div>
-    <div class="hero-stat"><div class="label">Max drawdown ${tip("Maior queda percentual do patrimônio desde um topo anterior.")}</div><b class="${signCls(r.max_drawdown)}">${pct(r.max_drawdown, 1)}</b></div>`;
+    <div class="hero-stats">
+      ${statTile("Hoje", signedBrl(t.day_pnl_brl), signCls(t.day_pnl_brl), "Variação de valor desde o fechamento anterior, em reais.")}
+      ${statTile("Volatilidade anual", `${nf(r.vol_annual, 1)}%`, "", "Volatilidade dos retornos diários anualizada (252 pregões). Mede o quanto o patrimônio oscila.")}
+      ${statTile("Max drawdown", pct(r.max_drawdown, 1), "neg", "Maior queda percentual do patrimônio desde um topo anterior.")}
+      ${statTile("VaR 95% · 1 dia", signedBrl(r.var95_1d_brl), "neg", "Perda estimada em um dia ruim (5% dos casos), em reais.")}
+    </div>`;
 }
 
 /* ---------- carteira ---------- */
@@ -170,34 +245,43 @@ function renderPositions(d) {
     `<th class='num'>Valorização ${tip("Lucro ou prejuízo em reais e em percentual sobre o custo de aquisição.")}</th>`,
     `<th class='num hide-sm'>Peso ${tip("Participação da posição no patrimônio total.")}</th>`,
     `<th class='num'>Valor ${tip("Valor de mercado atual da posição em reais.")}</th>`,
+    "<th class='chev-col'></th>",
   ];
   const rows = d.portfolio.positions.map((p) => `
     <tr ${d.assets[p.ticker] ? `class="clickable" data-asset="${p.ticker}"` : ""}>
-      <td>${tickerCell(p.ticker, p.name, p.class, d)}</td>
-      <td class="num">${money(p.price, p.currency === "USDT" ? "US$" : "R$")}</td>
+      <td class="td-p-ticker">${tickerCell(p.ticker, p.name, p.class, d)}</td>
+      <td class="num td-p-price">${money(p.price, p.currency === "USDT" ? "US$" : "R$")}</td>
       <td class="num hide-sm dim">${money(p.avg_price, p.currency === "USDT" ? "US$" : "R$")}</td>
       <td class="num hide-sm"><canvas class="spark" data-spark="${p.ticker}"></canvas></td>
-      <td class="num">
+      <td class="num td-p-pnl">
         ${brlArrow(p.pnl_brl)}
-        <span class="asset-name ${signCls(p.pnl_pct)}">${arrow(p.pnl_pct)} ${pct(p.pnl_pct)}</span>
+        <span class="asset-name ${signCls(p.pnl_pct)}">${pct(p.pnl_pct)}</span>
       </td>
-      <td class="num hide-sm dim">${nf(p.weight, 1)}%</td>
-      <td class="num">${brl(p.value_brl)}</td>
+      <td class="num hide-sm dim">
+        <span class="weight"><span class="track"><i style="width:${p.weight}%"></i></span>${nf(p.weight, 1)}%</span>
+      </td>
+      <td class="num td-p-value">${brl(p.value_brl)}</td>
+      <td class="chev-col">${d.assets[p.ticker] ? '<span class="chev">›</span>' : ""}</td>
     </tr>`).join("");
 
   $("#positions").innerHTML = `
-    <div class="panel-title"><h2>Posições</h2></div>
     <div class="positions-body">
-      <div class="positions-table">${table(head, [rows])}</div>
+      <div class="positions-table">
+        <div class="panel-title"><h2>Posições</h2></div>
+        ${table(head, [rows])}
+      </div>
       <aside class="positions-comp">
         <div class="panel-title">
-          <h2>Composição ${tip("Peso de cada classe ou de cada posição no patrimônio. O mesmo toggle não altera a tabela de posições.")}</h2>
+          <h2>Composição ${tip("Peso de cada classe ou de cada posição no patrimônio. O toggle não altera a tabela de posições.")}</h2>
         </div>
         <div class="seg">
           <button class="${state.breakdown === "detalhe" ? "" : "active"}" data-breakdown="classe">Por classe</button>
           <button class="${state.breakdown === "detalhe" ? "active" : ""}" data-breakdown="detalhe">Por entrada</button>
         </div>
-        <div id="breakdown-chart" class="breakdown-chart"></div>
+        <div class="donut-wrap">
+          <div id="breakdown-chart" class="breakdown-chart"></div>
+          <div class="donut-center"><span>Total</span><b>${brl(d.portfolio.totals.value_brl)}</b></div>
+        </div>
         <div id="breakdown-legend" class="breakdown-legend"></div>
       </aside>
     </div>`;
@@ -210,37 +294,36 @@ function renderPositions(d) {
   renderBreakdownChart(d);
 }
 
-function scenarioRows(scen) {
+function scenarioCards(scen, valueFmt) {
   const list = Object.entries(scen).map(([h, v]) => ({ h: Number(h), ...v }));
   const maxAbs = Math.max(...list.flatMap((s) => [Math.abs(s.p10), Math.abs(s.p90)]), 1);
   return list.map((s) => {
     const left = 50 + (s.p10 / maxAbs) * 48;
     const width = ((s.p90 - s.p10) / maxAbs) * 48;
-    return `<tr>
-      <td class="dim" style="width:34px">${s.h}d</td>
-      <td style="width:46%">
-        <div class="rangebar"><i style="left:${left}%;width:${Math.max(width, 2)}%"></i><u style="left:50%"></u></div>
-      </td>
-      <td class="num">
-        <span class="faint">${withSign(s.p10, 1)}</span>
-        <span class="${signCls(s.p50)}">${withSign(s.p50, 1)}</span>
-        <span class="faint">${withSign(s.p90, 1)}</span>
-        <span class="asset-name">${brl(s.p50_price)} em ${s.h}d · ${nf(s.prob_up, 0)}% de alta</span>
-      </td>
-    </tr>`;
+    return `<div class="scenario-card">
+      <div class="sc-head">
+        <span class="sc-h">${s.h} dias</span>
+        <span class="sc-prob ${s.prob_up >= 55 ? "pos" : s.prob_up <= 45 ? "neg" : "dim"}" title="Percentual de dias históricos que terminaram em alta neste horizonte">${nf(s.prob_up, 0)}% alta</span>
+      </div>
+      <div class="sc-value">${valueFmt(s)}</div>
+      <div class="sc-delta ${signCls(s.p50)}">${withSign(s.p50, 1)}% na mediana</div>
+      <div class="rangebar"><i style="left:${left}%;width:${Math.max(width, 2)}%"></i><u style="left:50%"></u></div>
+      <div class="sc-range"><span>${withSign(s.p10, 1)}%</span><span>${withSign(s.p90, 1)}%</span></div>
+    </div>`;
   }).join("");
 }
 
 function renderPortScenarios(d) {
   $("#port-scenarios").innerHTML = `
     <div class="panel-title">
-      <h2>Cenários da carteira ${tip("Faixa histórica de retornos do patrimônio com os pesos atuais. P10 é o cenário pessimista, P90 o otimista; P50 é a mediana.")}</h2>
-      <span class="hint">P10 · P50 · P90</span>
+      <h2>Simulação histórica</h2>
+      <span class="hint">onde o patrimônio estaria em cada prazo ${tip("Repete os retornos diários da carteira no passado, com os pesos atuais. A barra vai do 10º ao 90º percentil; o traço é a mediana.")}</span>
     </div>
-    <table><tbody>${scenarioRows(d.portfolio.scenarios)}</tbody></table>
-    <p class="faint" style="font-size:10.5px;margin:12px 0 0">
-      Distribuição histórica dos retornos com os pesos atuais. Não é previsão.
-    </p>`;
+    <p class="scenario-note">
+      Repete os retornos diários históricos da carteira com os pesos atuais. A barra mostra a faixa
+      entre os 10% piores e os 10% melhores resultados; o traço é a mediana.
+    </p>
+    <div class="scenario-grid">${scenarioCards(d.portfolio.scenarios, (s) => brl(s.p50_price))}</div>`;
 }
 
 function renderBreakdownChart(d) {
@@ -257,19 +340,20 @@ function renderBreakdownChart(d) {
     backgroundColor: "transparent",
     tooltip: {
       trigger: "item",
-      backgroundColor: "rgba(18,21,26,.96)",
-      borderColor: "#232833",
-      padding: [8, 10],
-      textStyle: { color: "#e6e9ef", fontSize: 11, fontFamily: "SF Mono, monospace" },
+      backgroundColor: "rgba(20,25,34,.97)",
+      borderColor: "rgba(255,255,255,.13)",
+      padding: [8, 11],
+      textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "inherit" },
       formatter: (p) => `<b>${p.name}</b><br/>${brl(p.value)} · ${nf(p.percent, 1)}%`,
     },
     series: [{
       type: "pie",
-      radius: ["54%", "86%"],
+      radius: ["56%", "88%"],
       center: ["50%", "50%"],
-      itemStyle: { borderColor: "#12151a", borderWidth: 2 },
+      startAngle: 90,
+      itemStyle: { borderColor: "#0f1218", borderWidth: 2 },
       label: { show: false },
-      emphasis: { scaleSize: 4 },
+      emphasis: { scaleSize: 5 },
       data: items.map((it, i) => ({
         name: it.label,
         value: it.value,
@@ -291,71 +375,191 @@ function renderBreakdownChart(d) {
 function renderPortfolioDetail(d) {
   const r = d.portfolio.risk;
   const e = d.portfolio.exposure;
+  const t = d.portfolio.totals;
+  const cash = Math.max(0, 100 - t.invested_weight);
+  const hhi = r.hhi ?? 0;
+  const top = d.portfolio.positions[0];
 
   $("#portfolio-detail").innerHTML = `
-    <div class="grid-2" style="margin-top:0">
-      <div>
-        <div class="panel-title"><h2>Risco ${tip("Métricas calculadas sobre o histórico de retornos da carteira com os pesos atuais.")}</h2></div>
-        <dl class="kv">
-          <dt>Volatilidade anual ${tip("Oscilação anualizada do patrimônio. Quanto maior, mais volátil.")}</dt><dd>${nf(r.vol_annual, 1)}%</dd>
-          <dt>Max drawdown ${tip("Maior queda desde um topo, em percentual.")}</dt><dd class="neg">${pct(r.max_drawdown, 1)}</dd>
-          <dt>VaR 95% (1 dia) ${tip("Perda estimada em um dia ruim (5% dos casos), em reais.")}</dt><dd class="neg">${brl(r.var95_1d_brl)}</dd>
-          <dt>VaR 95% ${tip("Mesma perda estimada, agora em percentual do patrimônio.")}</dt><dd>${pct(r.var95_1d_pct, 2)}</dd>
-          <dt>Concentração (HHI) ${tip("Índice de concentração: quanto mais alto, mais o patrimônio depende de poucas posições.")}</dt><dd>${nf(r.hhi, 3)} · ${r.concentration}</dd>
-        </dl>
+    <div class="panel-title">
+      <h2>Diversificação</h2>
+      <span class="hint">concentração e exposição com os pesos atuais ${tip("Calculado sobre as posições da carteira. Não inclui a aba Binance.")}</span>
+    </div>
+    <div class="risk-grid">
+      <div class="risk-stat">
+        <span>Concentração ${tip("Índice HHI (Herfindahl-Hirschman): soma dos quadrados dos pesos. Quanto mais perto de 1, mais concentrada a carteira.")}</span>
+        <b>${nf(hhi, 3)}</b>
+        <small>${r.concentration || "—"}</small>
+        <div class="hhi-scale"><i style="left:${Math.min(hhi * 100, 100)}%"></i></div>
       </div>
-      <div>
-        <div class="panel-title"><h2>Exposição ${tip("Parcela do patrimônio exposta a cada tipo de risco.")}</h2></div>
-        <dl class="kv">
-          <dt>Cripto ${tip("Peso de ativos cripto no patrimônio total.")}</dt><dd>${nf(e.crypto, 1)}%</dd>
-          <dt>Ativos em dólar ${tip("Cripto e ativos dolarizados, como IVVB11 e GOLD11.")}</dt><dd>${nf(e.usd_linked, 1)}%</dd>
-          <dt>Caixa ${tip("Parcela não investida, mantida em caixa.")}</dt><dd>${nf(100 - d.portfolio.totals.invested_weight, 1)}%</dd>
-          <dt>Ativos na carteira</dt><dd>${d.portfolio.positions.length}</dd>
-          <dt>PTAX ${tip("Câmbio dólar/reais usado para converter ativos em US$.")}</dt><dd>${nf(d.meta.ptax, 3)}</dd>
-        </dl>
-      </div>
+      <div class="risk-stat"><span>Maior posição</span><b>${top ? `${top.ticker} · ${nf(top.weight, 1)}%` : "—"}</b><small>${top ? top.name : "sem posições"}</small></div>
+      <div class="risk-stat"><span>Ativos em dólar</span><b>${nf(e.usd_linked, 1)}%</b><small>cripto e exposição internacional</small></div>
+      <div class="risk-stat"><span>Caixa</span><b>${nf(cash, 1)}%</b><small>fora do mercado</small></div>
     </div>`;
 }
 
 /* ---------- ativos ---------- */
 
+const ASSET_GROUPS = [["acao", "Ações"], ["etf", "ETFs"], ["crypto", "Cripto"]];
+
+function assetSearchGroups(d, query) {
+  const q = query.trim().toLowerCase();
+  return ASSET_GROUPS.map(([klass, label]) => ({
+    label,
+    items: Object.keys(d.assets)
+      .filter((t) => d.assets[t].class === klass)
+      .filter((t) => !q || `${t} ${d.assets[t].name}`.toLowerCase().includes(q)),
+  })).filter((g) => g.items.length);
+}
+
+function comboOptionHtml(t, d, active) {
+  const a = d.assets[t];
+  return `<li role="option" id="combo-opt-${t}" aria-selected="${t === state.asset}"
+      class="combo-option${active ? " active" : ""}" data-combo-option="${t}">
+    ${logo(t, d)}
+    <span class="combo-option-text"><b>${t}</b><small>${a.name}</small></span>
+    <span class="combo-option-meta">
+      <span>${money(a.metrics.price, a.currency)}</span>
+      <small class="${signCls(a.metrics.day_change)}">${arrow(a.metrics.day_change)} ${pct(a.metrics.day_change, 1)}</small>
+    </span>
+  </li>`;
+}
+
+function comboListHtml(d) {
+  const groups = assetSearchGroups(d, state.combo.query);
+  if (!groups.length) return `<li class="combo-empty">Nenhum ativo encontrado.</li>`;
+  let i = 0;
+  return groups.map((g) => `
+    <li class="combo-group" role="presentation">${g.label}</li>
+    ${g.items.map((t) => comboOptionHtml(t, d, i++ === state.combo.active)).join("")}
+  `).join("");
+}
+
+function comboOptions() {
+  return [...document.querySelectorAll("#asset-combo-list [data-combo-option]")];
+}
+
+function openCombo() {
+  const input = $("#asset-search");
+  const list = $("#asset-combo-list");
+  if (!input || !list) return;
+  state.combo.open = true;
+  state.combo.query = "";
+  state.combo.active = 0;
+  input.value = state.asset;
+  input.setAttribute("aria-expanded", "true");
+  list.hidden = false;
+  list.innerHTML = comboListHtml(state.data);
+  input.select();
+}
+
+function closeCombo() {
+  const input = $("#asset-search");
+  const list = $("#asset-combo-list");
+  state.combo.open = false;
+  input?.setAttribute("aria-expanded", "false");
+  input?.removeAttribute("aria-activedescendant");
+  if (list) list.hidden = true;
+  if (input) input.value = state.asset;
+}
+
+function filterCombo(value) {
+  const list = $("#asset-combo-list");
+  if (!list) return;
+  state.combo.query = value === state.asset ? "" : value;
+  state.combo.active = 0;
+  list.innerHTML = comboListHtml(state.data);
+}
+
+function moveCombo(delta) {
+  const opts = comboOptions();
+  if (!opts.length) return;
+  state.combo.active = (state.combo.active + delta + opts.length) % opts.length;
+  opts.forEach((el, i) => el.classList.toggle("active", i === state.combo.active));
+  const active = opts[state.combo.active];
+  active.scrollIntoView({ block: "nearest" });
+  $("#asset-search")?.setAttribute("aria-activedescendant", active.id);
+}
+
+function chooseCombo(ticker) {
+  if (!ticker) return;
+  state.asset = ticker;
+  closeCombo();
+  renderAsset(state.data);
+}
+
 function renderChips(d) {
-  $("#asset-chips").innerHTML = Object.values(d.assets).map((a) => `
-    <button class="chip ${a.ticker === state.asset ? "active" : ""}" data-chip="${a.ticker}">
-      ${logo(a.ticker, d)} ${a.ticker} <span class="faint">${nf(a.price, 2)}</span>
-    </button>`).join("");
+  state.combo.open = false;
+  const owned = d.portfolio.positions.map((p) => p.ticker).filter((t) => d.assets[t]);
+  const chipHtml = (t) => {
+    const a = d.assets[t];
+    return `<button class="chip ${t === state.asset ? "active" : ""}" data-chip="${t}" aria-pressed="${t === state.asset}">
+      ${logo(t, d)}
+      <span class="chip-main">
+        <b>${t}</b>
+        <small>${money(a.metrics.price, a.currency)}</small>
+      </span>
+      <span class="chip-delta ${signCls(a.metrics.day_change)}">${arrow(a.metrics.day_change)} ${pct(a.metrics.day_change, 1)}</span>
+    </button>`;
+  };
+
+  $("#asset-chips").innerHTML = `
+    <div class="asset-switch">
+      <div class="chips">${owned.map(chipHtml).join("")}</div>
+      <div class="picker" id="asset-picker">
+        <span class="label" id="asset-picker-label">Explorar</span>
+        <div class="combo">
+          <input class="combo-input" id="asset-search" type="text" role="combobox"
+            aria-autocomplete="list" aria-expanded="false" aria-controls="asset-combo-list"
+            aria-labelledby="asset-picker-label" autocomplete="off" spellcheck="false"
+            placeholder="Buscar ativo" value="${state.asset}">
+          <svg class="combo-caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="m4 6 4 4 4-4"/>
+          </svg>
+          <ul class="combo-list" id="asset-combo-list" role="listbox" aria-labelledby="asset-picker-label" hidden></ul>
+        </div>
+      </div>
+    </div>`;
 }
 
 function renderAssetHead(a) {
   const m = a.metrics;
-  const fx = a.currency === "US$" ? ` · ${brl(a.price_brl)}` : "";
+  const fx = a.currency === "US$"
+    ? `${brl(a.price_brl)} · US$ 1 = R$ ${nf(state.data.meta.ptax, 3)}`
+    : "B3 · negociação em reais";
+  const total = nf(a.score.total, 0);
+  const showCode = a.name !== a.ticker;
   $("#asset-head").innerHTML = `
     <div class="asset-head">
-      <div>
-        <div class="sym">
+      <div class="asset-id">
+        <div class="asset-topline">
           <span class="head-logo">${logo(a.ticker, state.data)}</span>
-          ${a.ticker}
           <span class="tag ${m.trend.toLowerCase()}">${m.trend}</span>
           <span class="tag">${cls(a.class)}</span>
+          ${showCode ? `<span class="asset-code">${a.ticker}</span>` : ""}
         </div>
-        <div class="px">${money(m.price, a.currency)}
-          <small class="${signCls(m.day_change)}">${arrow(m.day_change)} ${pct(m.day_change)} hoje</small>
+        <h1 class="asset-title">${a.name}</h1>
+        <div class="asset-price">${money(m.price, a.currency)}
+          <small class="${signCls(m.day_change)}">${arrow(m.day_change)} ${pct(m.day_change)} <span class="faint">hoje</span></small>
         </div>
-        <div class="faint" style="font-size:11px;margin-top:4px">
-          ${a.name}${fx} · ${a.currency === "US$" ? "US$ 1 = R$ " + nf(state.data.meta.ptax, 3) : "B3"}
-        </div>
+        <div class="asset-sub">${fx}</div>
       </div>
-      <div style="display:flex;gap:28px;align-items:center">
-        <div>
-          <div class="label" style="margin-bottom:8px">Leitura ${tip("Indicadores de tendência e momento calculados sobre o histórico de preços.")}</div>
-          <div class="kv" style="gap:4px 16px">
-            <dt>RSI 14 ${tip("Índice de força relativa (0–100). Acima de 70 sugere sobrecompra; abaixo de 30, sobrevenda.")}</dt><dd>${nf(m.rsi, 1)}</dd>
-            <dt>vs SMA200 ${tip("Distância do preço atual em relação à média móvel de 200 dias.")}</dt><dd class="${signCls(m.price - m.sma200)}">${arrow(m.price - m.sma200)} ${pct((m.price / m.sma200 - 1) * 100)}</dd>
-            <dt>da máxima 52s ${tip("Queda desde o maior preço das últimas 52 semanas.")}</dt><dd class="neg">${pct(m.dd_from_high, 1)}</dd>
+      <div class="asset-side">
+        <div class="asset-reading">
+          <div class="label">Leitura ${tip("Indicadores de tendência e momento calculados sobre o histórico de preços.")}</div>
+          <div class="kv">
+            <dt>RSI 14 ${tip("Índice de força relativa (0–100). Acima de 70 sugere sobrecompra; abaixo de 30, sobrevenda.")}</dt>
+            <dd>${nf(m.rsi, 1)}</dd>
+            <dt>vs SMA200 ${tip("Distância do preço atual em relação à média móvel de 200 dias.")}</dt>
+            <dd class="${signCls(m.price - m.sma200)}">${arrow(m.price - m.sma200)} ${pct((m.price / m.sma200 - 1) * 100)}</dd>
+            <dt>da máxima 52s ${tip("Queda desde o maior preço das últimas 52 semanas.")}</dt>
+            <dd class="neg">${pct(m.dd_from_high, 1)}</dd>
           </div>
         </div>
-        <div>
-          <div class="score-ring" style="--pct:${a.score.total}"><b>${a.score.total}</b></div>
+        <div class="asset-score">
+          <div class="score-ring" style="--pct:${a.score.total};--ring:${ringColor(a.score.total)}">
+            <b>${total}</b><span>/100</span>
+          </div>
           <div class="score-caption">${a.score.label} ${tip("Score de 0 a 100 combinando tendência, momento, valor e qualidade. Não é recomendação.")}</div>
         </div>
       </div>
@@ -369,7 +573,7 @@ function renderAssetChart(a) {
 
   const c = a.candles;
   const dates = c.map((r) => r[0]);
-  const ohlc = c.map((r) => [r[1], r[4], r[2], r[3]]);
+  const ohlc = c.map((r) => [r[1], r[4], r[3], r[2]]);
   const last = c.length - 1;
   const lastClose = c[last][4];
   const hs = state.data.horizons;
@@ -380,6 +584,15 @@ function renderAssetChart(a) {
     return d.toISOString().slice(0, 10);
   });
   const x = [...dates, ...future];
+  const windowDays = PERIOD_DAYS[state.period] ?? 182;
+  let start = 0;
+  if (windowDays) {
+    const cutoff = new Date(dates[last] + "T00:00:00");
+    cutoff.setDate(cutoff.getDate() - windowDays);
+    const iso = cutoff.toISOString().slice(0, 10);
+    start = Math.max(0, dates.findIndex((d) => d >= iso));
+  }
+  const startPct = x.length > 1 ? (start / (x.length - 1)) * 100 : 0;
   const pad = new Array(last).fill(null);
   const sc = a.scenarios;
   const p10 = [...pad, lastClose, ...hs.map((h) => sc[h].p10_price)];
@@ -387,40 +600,41 @@ function renderAssetChart(a) {
   const p50 = [...pad, lastClose, ...hs.map((h) => sc[h].p50_price)];
 
   const axisCommon = {
-    axisLine: { lineStyle: { color: "#1e232b" } },
+    axisLine: { lineStyle: { color: "rgba(255,255,255,.09)" } },
     axisTick: { show: false },
-    axisLabel: { color: "#5d6673", fontSize: 10, fontFamily: "SF Mono, monospace" },
-    splitLine: { lineStyle: { color: "#151920" } },
+    axisLabel: { color: "#6b7484", fontSize: 10, fontFamily: "'SF Mono', ui-monospace, monospace" },
+    splitLine: { lineStyle: { color: "rgba(255,255,255,.05)" } },
   };
 
   chartInstance.setOption({
     animation: false,
     backgroundColor: "transparent",
     grid: [
-      { left: 6, right: 58, top: 18, height: "58%" },
-      { left: 6, right: 58, top: "76%", height: "12%" },
+      { left: 8, right: 62, top: 14, height: "60%" },
+      { left: 8, right: 62, top: "77%", height: "13%" },
     ],
-    axisPointer: { link: [{ xAxisIndex: "all" }], label: { backgroundColor: "#232833" } },
+    axisPointer: { link: [{ xAxisIndex: "all" }], label: { backgroundColor: "#1a202b" } },
     tooltip: {
       trigger: "axis",
-      backgroundColor: "rgba(18,21,26,.96)",
-      borderColor: "#232833",
-      padding: [8, 10],
-      textStyle: { color: "#e6e9ef", fontSize: 11, fontFamily: "SF Mono, monospace" },
+      backgroundColor: "rgba(15,18,24,.97)",
+      borderColor: "rgba(255,255,255,.12)",
+      padding: [9, 12],
+      textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "-apple-system, 'SF Pro Text', sans-serif" },
       formatter: (params) => {
         const i = params[0].dataIndex;
         if (i > last) {
           const h = hs[i - last - 1];
           const s = sc[h];
-          return `<b>${future[i - last - 1]}</b> · cenário ${h}d<br/>
-            P90 ${money(s.p90_price, a.currency)}<br/>
+          return `<b>Faixa em ${h} dias</b><br/>${future[i - last - 1]}<br/>
+            P90 <b>${money(s.p90_price, a.currency)}</b><br/>
             P50 ${money(s.p50_price, a.currency)}<br/>
-            P10 ${money(s.p10_price, a.currency)}`;
+            P10 ${money(s.p10_price, a.currency)}<br/>
+            <span style="color:#9aa4b5">${nf(s.prob_up, 0)}% de chance de alta</span>`;
         }
         const row = c[i];
         return `<b>${row[0]}</b><br/>
-          ab ${money(row[1], a.currency)} · fe ${money(row[4], a.currency)}<br/>
-          máx ${money(row[2], a.currency)} · mín ${money(row[3], a.currency)}`;
+          abertura ${money(row[1], a.currency)} · fechamento <b>${money(row[4], a.currency)}</b><br/>
+          máxima ${money(row[2], a.currency)} · mínima ${money(row[3], a.currency)}`;
       },
     },
     xAxis: [
@@ -431,7 +645,7 @@ function renderAssetChart(a) {
       { scale: true, gridIndex: 0, position: "right", ...axisCommon, axisLine: { show: false } },
       { scale: true, gridIndex: 1, position: "right", show: false },
     ],
-    dataZoom: [{ type: "inside", xAxisIndex: [0, 1], start: 68, end: 100 }],
+    dataZoom: [{ type: "inside", xAxisIndex: [0, 1], start: startPct, end: 100 }],
     series: [
       {
         type: "candlestick",
@@ -476,17 +690,28 @@ function renderAssetChart(a) {
       },
     ],
   });
+
+  document.querySelectorAll("[data-period]").forEach((b) =>
+    b.classList.toggle("active", b.dataset.period === state.period));
+
+  const symbol = (a.class === "crypto" ? "BINANCE:" : "BMFBOVESPA:") + a.ticker;
+  const tv = $("#tv-link");
+  tv.href = "https://www.tradingview.com/chart/?symbol=" + encodeURIComponent(symbol);
+  tv.title = `Abrir ${a.ticker} no TradingView`;
 }
 
 function renderAssetCards(a) {
   const m = a.metrics;
-  const parts = a.score.parts.map((p) => `
-    <div class="score-part">
+  const parts = a.score.parts.map((p) => {
+    const ratio = p.points / p.max;
+    const color = ratio >= 0.7 ? "#34d399" : ratio >= 0.4 ? "#7dd3fc" : "#f87171";
+    return `<div class="score-part">
       <span>${p.name}</span>
-      <span class="num ${p.points ? "" : "faint"}">${nf(p.points, 0)}/${p.max}</span>
-      <div class="bar"><i style="width:${(p.points / p.max) * 100}%"></i></div>
+      <span class="num ${p.points ? "" : "faint"}">${nf(p.points, 0)}<em>/${p.max}</em></span>
+      <div class="bar"><i style="width:${ratio * 100}%;background:${p.points ? color : "transparent"}"></i></div>
       <span class="why">${p.why}</span>
-    </div>`).join("");
+    </div>`;
+  }).join("");
 
   const fund = a.fundamentals;
   const fundRows = fund ? [
@@ -514,46 +739,43 @@ function renderAssetCards(a) {
     [`Mín 52s ${tip("Menor preço das últimas 52 semanas.")}`, money(m.low52, a.currency)],
   ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
 
-  const scenRows = Object.entries(a.scenarios).map(([h, s]) => `
-    <tr>
-      <td class="dim">${h} dias</td>
-      <td class="num faint">${money(s.p10_price, a.currency)}</td>
-      <td class="num">${money(s.p50_price, a.currency)}</td>
-      <td class="num faint">${money(s.p90_price, a.currency)}</td>
-      <td class="num ${s.prob_up >= 50 ? "pos" : "neg"}">${nf(s.prob_up, 0)}%</td>
-      <td class="num faint hide-sm">${withSign(s.p50, 1)}%</td>
-    </tr>`).join("");
-
   const an = a.fundamental_analysis;
-  const analysisPanel = an ? `
-    <div class="panel" style="margin-top:16px">
-      <div class="panel-title"><h2>Análise dos fundamentos</h2><span class="hint">regras sobre os números acima</span></div>
-      <p class="analysis-verdict ${an.tone}">${an.headline}</p>
-      <ul class="analysis">${an.bullets.map((b) => `<li class="${b.tone}">${b.text}</li>`).join("")}</ul>
-    </div>` : "";
+  const analysis = an ? `
+        <div class="analysis-block">
+          <p class="analysis-verdict ${an.tone}">${an.headline}</p>
+          <ul class="analysis">${an.bullets.map((b) => `<li class="${b.tone}">${b.text}</li>`).join("")}</ul>
+        </div>` : "";
+
+  const src = a.fundamentals ? (state.data.source === "mock" ? "simulado" : "fundamentus") : "sem dados";
 
   $("#asset-cards").innerHTML = `
-    <div class="grid-3" style="margin-top:0">
+    <div class="asset-grid">
       <div class="panel">
-        <div class="panel-title"><h2>Indicadores</h2></div>
-        <dl class="kv">${metricRows}</dl>
-      </div>
-      <div class="panel">
-        <div class="panel-title"><h2>Score</h2><span class="hint">${a.score.total}/100</span></div>
+        <div class="panel-title"><h2>Score</h2><span class="hint">0 a 100</span></div>
+        <div class="score-total">
+          <div class="score-total-row">
+            <b>${nf(a.score.total, 0)}<em>/100</em></b>
+            <span class="score-badge ${scoreBand(a.score.total)}">${a.score.label}</span>
+          </div>
+          <div class="bar"><i style="width:${a.score.total}%;background:${ringColor(a.score.total)}"></i></div>
+        </div>
         <div class="score-parts">${parts}</div>
       </div>
       <div class="panel">
-        <div class="panel-title"><h2>Fundamentos</h2><span class="hint">${a.fundamentals ? (state.data.source === "mock" ? "simulado" : "fundamentus") : "—"}</span></div>
-        <dl class="kv">${fundRows}</dl>
+        <div class="panel-title"><h2>Indicadores</h2><span class="hint">tendência e momento</span></div>
+        <dl class="kv">${metricRows}</dl>
+      </div>
+      <div class="panel">
+        <div class="panel-title"><h2>Fundamentos</h2><span class="hint">${src}</span></div>
+        <dl class="kv">${fundRows}</dl>${analysis}
       </div>
     </div>
-    ${analysisPanel}
     <div class="panel" style="margin-top:16px">
-      <div class="panel-title"><h2>Cenários por horizonte ${tip("Faixa de preço provável segundo a distribuição histórica de retornos. P10 é o pessimista, P90 o otimista.")}</h2><span class="hint">retornos históricos · ${Object.values(a.scenarios)[0]?.samples ?? 0} amostras no curto prazo</span></div>
-      ${table(
-        ["Horizonte", "<th class='num'>P10</th>", "<th class='num'>P50</th>", "<th class='num'>P90</th>", "<th class='num'>Prob. alta</th>", "<th class='num hide-sm'>Mediana</th>"],
-        [scenRows]
-      )}
+      <div class="panel-title">
+        <h2>Faixas de preço por horizonte</h2>
+        <span class="hint">preço mediano · faixa P10–P90 em % ${tip("Repete os retornos históricos do ativo. P10 é o resultado pessimista, P90 o otimista; P50 é a mediana.")}</span>
+      </div>
+      <div class="scenario-grid">${scenarioCards(a.scenarios, (s) => money(s.p50_price, a.currency))}</div>
     </div>`;
 }
 
@@ -569,54 +791,73 @@ function renderAsset(d) {
 /* ---------- scanner ---------- */
 
 function renderScannerToolbar(d) {
-  const k = state.filter.klass;
+  const { klass, trend, minScore } = state.filter;
+  const classOpts = [["all", "Todos"], ["acao", "Ações"], ["etf", "ETFs"], ["crypto", "Cripto"]];
+  const trendOpts = [["all", "Todas"], ["Alta", "Alta"], ["Lateral", "Lateral"], ["Baixa", "Baixa"]];
+  const scoreOpts = [[0, "Todos"], [70, "≥ 70"], [55, "≥ 55"], [40, "≥ 40"]];
   $("#scanner-toolbar").innerHTML = `
-    <input class="search" id="scan-q" placeholder="filtrar por ticker ou nome" value="${state.filter.q}">
-    <div class="chips" style="margin:0">
-      ${["all", "acao", "etf", "crypto"].map((c) => `
-        <button class="chip ${k === c ? "active" : ""}" data-class="${c}">
-          ${c === "all" ? "Todos" : c === "acao" ? "Ações" : c === "etf" ? "ETFs" : "Cripto"}
-        </button>`).join("")}
-      <label class="toggle">
-        <input type="checkbox" id="scan-200" ${state.filter.above200 ? "checked" : ""}>
-        acima da SMA200
-      </label>
-    </div>`;
+    <div class="search-wrap">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>
+      </svg>
+      <input class="search" id="scan-q" placeholder="Buscar ticker ou nome" aria-label="Buscar ativo" value="${state.filter.q}">
+    </div>
+    <div class="seg" role="group" aria-label="Classe do ativo">
+      ${classOpts.map(([v, label]) => `
+        <button class="${klass === v ? "active" : ""}" data-class="${v}">${label}</button>`).join("")}
+    </div>
+    <label class="tool-filter">Tendência
+      <select id="scan-trend" class="tool-select">
+        ${trendOpts.map(([v, label]) => `<option value="${v}" ${trend === v ? "selected" : ""}>${label}</option>`).join("")}
+      </select>
+    </label>
+    <label class="tool-filter">Score
+      <select id="scan-score" class="tool-select">
+        ${scoreOpts.map(([v, label]) => `<option value="${v}" ${minScore === v ? "selected" : ""}>${label}</option>`).join("")}
+      </select>
+    </label>
+    <label class="toggle" style="margin-left:auto">
+      <input type="checkbox" id="scan-200" ${state.filter.above200 ? "checked" : ""}>
+      acima da SMA200
+    </label>`;
 }
 
 function scannerRows(d) {
-  const { q, klass, above200 } = state.filter;
+  const { q, klass, above200, trend, minScore } = state.filter;
   let rows = d.scan.filter((s) => {
     if (klass !== "all" && s.class !== klass) return false;
     if (above200 && !s.above_sma200) return false;
+    if (trend !== "all" && s.trend !== trend) return false;
+    if (minScore && s.score < minScore) return false;
     if (q && !(s.ticker + " " + s.name).toLowerCase().includes(q.toLowerCase())) return false;
     return true;
   });
   const { key, dir } = state.sort;
   rows.sort((a, b) => {
     const va = a[key], vb = b[key];
-    if (typeof va === "string") return va.localeCompare(vb) * dir;
+    if (typeof va === "string" || typeof vb === "string") {
+      return String(va ?? "").localeCompare(String(vb ?? "")) * dir;
+    }
     return ((va ?? -Infinity) - (vb ?? -Infinity)) * dir;
   });
 
-  if (!rows.length) return `<tr><td colspan="9" class="empty">Nenhum ativo com esses filtros.</td></tr>`;
+  scanCount = rows.length;
+  if (!rows.length) return `<tr><td colspan="12" class="empty">Nenhum ativo com esses filtros.</td></tr>`;
 
   return rows.map((s) => `
     <tr ${d.assets[s.ticker] ? `class="clickable" data-asset="${s.ticker}"` : ""}>
-      <td>${tickerCell(s.ticker, s.name, s.class, d)}</td>
-      <td class="num">${money(s.price, s.currency)}</td>
-      <td class="num">${pctArrow(s.day_change)}</td>
-      <td class="num hide-sm">${pctArrow(s.ret_30d)}</td>
-      <td><span class="tag ${s.trend.toLowerCase()}">${s.trend}</span></td>
-      <td class="num">${nf(s.rsi, 0)}</td>
-      <td class="num hide-sm">${s.dy != null ? nf(s.dy, 1) + "%" : "—"}</td>
-      <td class="num hide-sm">${s.pl != null ? nf(s.pl, 1) : "—"}</td>
-      <td class="num">
-        <span class="mini-score">
-          <span class="bar"><i style="width:${s.score}%"></i></span>
-          <span>${nf(s.score, 0)}</span>
-        </span>
+      <td class="td-ticker">${tickerCell(s.ticker, s.name, s.class, d)}</td>
+      <td class="num td-price">${money(s.price, s.currency)}</td>
+      ${SCAN_RETURNS.map(([k]) => `<td class="num td-ret">${pctArrow(s[k])}</td>`).join("")}
+      <td class="num td-scan-spark hide-sm" title="60 dias">
+        <canvas class="spark" data-spark-scan="${s.ticker}"></canvas>
       </td>
+      <td class="td-trend"><span class="tag ${s.trend.toLowerCase()}">${s.trend}</span></td>
+      <td class="num td-rsi">${nf(s.rsi, 0)}</td>
+      <td class="num td-dy hide-sm">${s.dy != null ? nf(s.dy, 1) + "%" : "—"}</td>
+      <td class="num td-pl hide-sm">${s.pl != null ? nf(s.pl, 1) : "—"}</td>
+      <td class="num td-score"><span class="score-badge ${scoreBand(s.score)}">${nf(s.score, 0)}</span></td>
+      <td class="chev-col">${d.assets[s.ticker] ? '<span class="chev">›</span>' : ""}</td>
     </tr>`).join("");
 }
 
@@ -625,8 +866,8 @@ function renderScanner(d) {
   const cols = [
     ["ticker", "Ativo", ""],
     ["price", "Preço", "num"],
-    ["day_change", "Dia", "num"],
-    ["ret_30d", "30d", "num hide-sm"],
+    ...SCAN_RETURNS.map(([key, label]) => [key, label, "num"]),
+    ["spark", "60d", "num hide-sm"],
     ["trend", "Tendência", ""],
     ["rsi", "RSI", "num"],
     ["dy", "DY", "num hide-sm"],
@@ -634,26 +875,48 @@ function renderScanner(d) {
     ["score", "Score", "num"],
   ];
   const colTips = {
+    spark: tip("Mini gráfico dos últimos 60 dias."),
     rsi: tip("Força relativa de 0 a 100."),
     dy: tip("Dividend yield dos últimos 12 meses."),
     pl: tip("Preço sobre lucro; menor costuma indicar desconto."),
     score: tip("Score de 0 a 100 por tendência, momento, valor e qualidade."),
   };
   const head = cols.map(([key, label, klass]) => {
+    if (key === "spark") return `<th class="${klass}">${label}${colTips[key] || ""}</th>`;
     const arrow = state.sort.key === key ? `<span class="arrow">${state.sort.dir > 0 ? "↑" : "↓"}</span>` : "";
     return `<th class="sortable ${klass}" data-sort="${key}">${label}${colTips[key] || ""}${arrow}</th>`;
   });
+  head.push("<th class='chev-col'></th>");
+
+  const total = d.scan.length;
+  const above = d.scan.filter((s) => s.above_sma200).length;
+  const up = d.scan.filter((s) => s.day_change > 0).length;
+  const best = d.scan.reduce((a, b) => (b.score > a.score ? b : a), d.scan[0]);
+
+  $("#scanner-summary").innerHTML = `
+    <div class="scan-stat"><span>Monitorados</span><b>${total}</b></div>
+    <div class="scan-stat"><span>Acima da SMA200</span><b>${above}</b><small>${nf((above / total) * 100, 0)}% do total</small></div>
+    <div class="scan-stat"><span>Em alta hoje</span><b class="pos">${up}</b><small>${nf((up / total) * 100, 0)}% do total</small></div>
+    <div class="scan-stat"><span>Maior score</span><b>${best ? nf(best.score, 0) : "—"}</b><small>${best ? best.ticker : ""}</small></div>`;
+
+  const rows = scannerRows(d);
+  const sortLabel = cols.find(([k]) => k === state.sort.key)?.[1] || state.sort.key;
 
   $("#scanner-table").innerHTML = `
     <div class="panel-title">
       <h2>Triagem</h2>
-      <span class="hint">${d.scan.length} ativos · ordenado por ${state.sort.key}</span>
+      <span class="hint">${scanCount} de ${total} ativos · ${sortLabel} ${state.sort.dir > 0 ? "↑" : "↓"}</span>
     </div>
-    ${table(head, [scannerRows(d)])}
-    <p class="faint" style="font-size:10.5px;margin:14px 0 0">
-      Score combina tendência (40), momentum (25), valor/desconto (20) e qualidade (15).
+    ${table(head, [rows])}
+    <p class="footnote">
+      Score combina tendência (40), momento (25), valor/desconto (20) e qualidade (15).
       Triagem quantitativa, não recomendação.
     </p>`;
+
+  const sparks = new Map(d.scan.map((s) => [s.ticker, s.spark]));
+  $("#scanner-table").querySelectorAll("[data-spark-scan]").forEach((canvas) => {
+    drawSpark(canvas, sparks.get(canvas.dataset.sparkScan));
+  });
 }
 
 /* ---------- binance ---------- */
@@ -681,28 +944,59 @@ function renderBinance(d) {
   const when = new Date(b.fetched_at).toLocaleString("pt-BR", {
     day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit",
   });
-  const top = b.assets[0];
   const earn = b.assets.filter((a) => a.earn);
   const earnTotal = earn.reduce((sum, a) => sum + a.value_usdt, 0);
-  const pnl = b.pnl_usdt == null
-    ? `<span class="dim">valorização indisponível</span>`
-    : `<span class="${signCls(b.pnl_usdt)}">${arrow(b.pnl_usdt)} ${signedUsd(b.pnl_usdt)}${b.pnl_pct == null ? "" : ` (${pct(b.pnl_pct)})`}</span>
-       estimado desde o custo`;
+  const ptax = d.meta.ptax;
+  const priced = b.assets.filter((a) => a.value_usdt > 0).sort((x, y) => y.value_usdt - x.value_usdt);
+  const topN = priced.slice(0, 4);
+  const restValue = priced.slice(4).reduce((sum, a) => sum + a.value_usdt, 0);
+  const comp = [
+    ...topN.map((a) => ({ name: a.asset, value: a.value_usdt })),
+    ...(restValue > 0 ? [{ name: "Outros", value: restValue }] : []),
+  ];
+  const topShare = priced[0] ? (priced[0].value_usdt / b.total_usdt) * 100 : 0;
+  const binancePalette = ["#f0b90b", "#7dd3fc", "#34d399", "#a78bfa", "#94a3b8"];
+
   summary.innerHTML = `
-    <div class="panel-title">
+    <div class="panel-title" style="grid-column:1/-1">
       <h2>Conta Binance</h2>
       <span class="hint">spot + earn · somente leitura · lida em ${when}</span>
     </div>
-    <div class="hero" style="padding:0;border:0;grid-template-columns:minmax(200px,1.5fr) repeat(4,auto)">
-      <div>
-        <div class="label">Total na Binance</div>
-        <div class="value">US$ ${nf(b.total_usdt)}</div>
-        <div class="sub">${b.assets.length} ativos · ${pnl} · <span class="${signCls(b.day_pnl_usdt)}">hoje ${arrow(b.day_pnl_usdt)} ${signedUsd(b.day_pnl_usdt)}</span></div>
+    <div class="acc-main">
+      <div class="label">Total na Binance ${tip("Soma das posições spot e Simple Earn, convertida em USDT.")}</div>
+      <div class="acc-value">US$ ${nf(b.total_usdt)}</div>
+      <div class="acc-sub">
+        ≈ ${brl(b.total_usdt * ptax)}
+        <span class="faint">· dólar PTAX ${nf(ptax, 3)}</span>
+        <span class="faint">·</span>
+        <span class="${signCls(b.day_pnl_usdt)}">${arrow(b.day_pnl_usdt)} ${signedUsd(b.day_pnl_usdt)} hoje</span>
       </div>
-      <div class="hero-stat"><div class="label">Valorização ${tip("Diferença entre o valor atual e o custo médio estimado pelo histórico de trades. Ativos sem histórico ficam de fora.")}</div><b class="${signCls(b.pnl_usdt)}">${b.pnl_usdt == null ? "—" : `${arrow(b.pnl_usdt)} ${signedUsd(b.pnl_usdt)}`}</b></div>
-      <div class="hero-stat"><div class="label">Hoje ${tip("Variação de valor desde o fechamento anterior, em dólar.")}</div><b class="${signCls(b.day_pnl_usdt)}">${arrow(b.day_pnl_usdt)} ${signedUsd(b.day_pnl_usdt)}</b></div>
-      <div class="hero-stat"><div class="label">Maior posição</div><b>${top ? `${top.asset} · ${nf(top.weight, 1)}%` : "—"}</b></div>
-      <div class="hero-stat"><div class="label">Em Earn</div><b>US$ ${nf(earnTotal)}</b></div>
+      <div class="acc-stats">
+        <div class="acc-stat">
+          <span>Valorização</span>
+          <b class="${signCls(b.pnl_usdt)}">${b.pnl_usdt == null ? "—" : signedUsd(b.pnl_usdt)}</b>
+          <small>${b.pnl_pct == null ? "sem custo estimado" : `${pct(b.pnl_pct)} desde o custo`}</small>
+        </div>
+        <div class="acc-stat">
+          <span>Custo estimado</span>
+          <b>${b.cost_usdt == null ? "—" : "US$ " + nf(b.cost_usdt)}</b>
+          <small>histórico de trades</small>
+        </div>
+        <div class="acc-stat">
+          <span>Em Earn</span>
+          <b>US$ ${nf(earnTotal)}</b>
+          <small>${earn.length} ${earn.length === 1 ? "ativo" : "ativos"}</small>
+        </div>
+      </div>
+    </div>
+    <div class="acc-side">
+      <div class="donut-wrap">
+        <div id="binance-chart" class="breakdown-chart"></div>
+        <div class="donut-center"><span>${priced[0] ? priced[0].asset : "Total"}</span><b>${nf(topShare, 0)}%</b></div>
+      </div>
+      <div class="breakdown-legend">
+        ${comp.map((c, i) => `<span class="legend-item"><i style="background:${binancePalette[i]}"></i>${c.name} <b>${nf((c.value / b.total_usdt) * 100, 1)}%</b></span>`).join("")}
+      </div>
     </div>`;
 
   const head = [
@@ -714,42 +1008,50 @@ function renderBinance(d) {
     `<th class='num'>Valorização ${tip("Lucro ou prejuízo em dólar e em percentual sobre o custo médio estimado.")}</th>`,
     "<th class='num hide-sm'>Peso</th>",
     "<th class='num'>Valor</th>",
+    "<th class='chev-col'></th>",
   ];
   const list = state.binance.hideDust
     ? b.assets.filter((a) => a.value_usdt >= 0.01)
     : b.assets;
   const hidden = b.assets.length - list.length;
   const rows = list.length
-    ? list.map((a, i) => `
-      <tr>
-        <td>
+    ? list.map((a, i) => {
+      const pair = d.assets[a.asset + "USDT"] ? a.asset + "USDT" : null;
+      return `
+      <tr ${pair ? `class="clickable" data-asset="${pair}" title="Abrir ${pair}"` : ""}>
+        <td class="b-asset">
           <div class="ticker-cell">
             ${logo(a.asset, d)}
             <div class="ticker-text">
-              <span class="ticker">${a.asset}${a.earn ? ' <span class="tag">Earn</span>' : ""}</span>
+              <span class="ticker">${a.asset}${a.earn ? ' <span class="tag earn">Earn</span>' : ""}</span>
               <span class="asset-name">${a.earn ? "Simple Earn" : "Spot"}</span>
             </div>
           </div>
         </td>
-        <td class="num hide-sm">${qtyFmt(a.qty)}</td>
-        <td class="num">US$ ${priceFmt(a.price_usdt)}</td>
-        <td class="num hide-sm dim">${a.avg_price_usdt ? "US$ " + priceFmt(a.avg_price_usdt) : "—"}</td>
-        <td class="num hide-sm">
-          <div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
-            <canvas class="spark" data-spark-binance="${i}" title="${a.ret_60d == null ? "sem histórico" : `60d ${pct(a.ret_60d)}`}"></canvas>
-            <span class="asset-name ${signCls(a.ret_60d)}">${a.ret_60d == null ? "—" : `${arrow(a.ret_60d)} ${pct(a.ret_60d)}`}</span>
-          </div>
+        <td class="num b-qty hide-sm">${qtyFmt(a.qty)}</td>
+        <td class="num b-price">US$ ${priceFmt(a.price_usdt)}</td>
+        <td class="num b-avg hide-sm dim">${a.avg_price_usdt ? "US$ " + priceFmt(a.avg_price_usdt) : "—"}</td>
+        <td class="num b-spark hide-sm">
+          ${a.spark && a.spark.length
+            ? `<div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
+                 <canvas class="spark" data-spark-binance="${i}" title="60d ${pct(a.ret_60d)}"></canvas>
+                 <span class="asset-name ${signCls(a.ret_60d)}">${arrow(a.ret_60d)} ${pct(a.ret_60d)}</span>
+               </div>`
+            : `<span class="faint">—</span>`}
         </td>
-        <td class="num">
+        <td class="num b-pnl">
           ${a.pnl_usdt == null
             ? `<span class="dim">—</span>`
             : `${usdArrow(a.pnl_usdt)}
-               <span class="asset-name ${signCls(a.pnl_pct)}">${arrow(a.pnl_pct)} ${pct(a.pnl_pct)}</span>`}
+               <span class="asset-name ${signCls(a.pnl_pct)}">${pct(a.pnl_pct)}</span>`}
         </td>
-        <td class="num hide-sm dim">${nf(a.weight, 1)}%</td>
-        <td class="num">US$ ${nf(a.value_usdt)}</td>
-      </tr>`).join("")
-    : `<tr><td colspan="8" class="empty">Nenhuma posição acima do filtro.</td></tr>`;
+        <td class="num b-weight hide-sm dim">
+          <span class="weight"><span class="track"><i style="width:${a.weight}%"></i></span>${nf(a.weight, 1)}%</span>
+        </td>
+        <td class="num b-value">US$ ${nf(a.value_usdt)}</td>
+        <td class="chev-col">${pair ? '<span class="chev">›</span>' : ""}</td>
+      </tr>`}).join("")
+    : `<tr><td colspan="9" class="empty">Nenhuma posição acima do filtro.</td></tr>`;
 
   const unpriced = b.unpriced?.length
     ? `<p class="faint" style="font-size:10.5px;margin:10px 0 0">
@@ -766,13 +1068,48 @@ function renderBinance(d) {
       </label>
     </div>
     ${table(head, [rows])}
-    <p class="faint" style="font-size:10.5px;margin:14px 0 0">
-      Saldos spot e Simple Earn (LD*) lidos da API da Binance, em dólar (USDT). Preço médio e
-      valorização são estimados pelo histórico de trades (myTrades, até 1.000 por par);
-      depósitos, P2P e transferências não entram no custo. Aba independente da Carteira
-      (portfolio.csv), não entra no cálculo de risco.
-    </p>
-    ${unpriced}`;
+    ${unpriced}
+    <details class="methodology">
+      <summary>Como os valores são calculados</summary>
+      <p>
+        Saldos spot e Simple Earn (LD*) lidos da API da Binance, em dólar (USDT). Preço médio e
+        valorização são estimados pelo histórico de trades (myTrades, até 1.000 por par);
+        depósitos, P2P e transferências não entram no custo. Aba independente da Carteira
+        (portfolio.csv), não entra no cálculo de risco.
+      </p>
+    </details>`;
+
+  binanceChart?.dispose();
+  binanceChart = null;
+  if (comp.length) {
+    binanceChart = echarts.init($("#binance-chart"));
+    binanceChart.setOption({
+      animation: false,
+      backgroundColor: "transparent",
+      tooltip: {
+        trigger: "item",
+        backgroundColor: "rgba(15,18,24,.97)",
+        borderColor: "rgba(255,255,255,.12)",
+        padding: [8, 11],
+        textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "-apple-system, 'SF Pro Text', sans-serif" },
+        formatter: (p) => `<b>${p.name}</b><br/>US$ ${nf(p.value)} · ${nf(p.percent, 1)}%`,
+      },
+      series: [{
+        type: "pie",
+        radius: ["58%", "90%"],
+        center: ["50%", "50%"],
+        startAngle: 90,
+        itemStyle: { borderColor: "#0f1218", borderWidth: 2 },
+        label: { show: false },
+        emphasis: { scaleSize: 5 },
+        data: comp.map((c, i) => ({
+          name: c.name,
+          value: c.value,
+          itemStyle: { color: binancePalette[i] },
+        })),
+      }],
+    });
+  }
 
   holdings.querySelectorAll("[data-spark-binance]").forEach((canvas) => {
     const a = list[Number(canvas.dataset.sparkBinance)];
@@ -780,15 +1117,229 @@ function renderBinance(d) {
   });
 }
 
+/* ---------- dados ---------- */
+
+function localRows() {
+  try {
+    const raw = localStorage.getItem(POS_STORAGE);
+    const rows = raw ? JSON.parse(raw) : null;
+    return Array.isArray(rows) ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalRows(rows) {
+  try {
+    localStorage.setItem(POS_STORAGE, JSON.stringify(rows));
+  } catch {
+    /* modo privado pode bloquear o localStorage; a tabela segue em memória */
+  }
+}
+
+async function fetchPortfolio() {
+  const resp = await fetch("/api/portfolio", { cache: "no-store" });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return resp.json();
+}
+
+async function postPortfolio(body) {
+  const resp = await fetch("/api/portfolio", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const out = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(out.error || `HTTP ${resp.status}`);
+  return out;
+}
+
+function dataRowsHtml() {
+  const s = state.dados;
+  if (!s.available) {
+    return `<tr><td colspan="6" class="empty">Editor indisponível. Rode <code>uv run stonks serve</code> para editar a carteira.</td></tr>`;
+  }
+  if (!s.rows.length) {
+    return `<tr><td colspan="6" class="empty">Nenhuma posição. Use “Adicionar”.</td></tr>`;
+  }
+  return s.rows.map((row, i) => `
+    <tr>
+      <td><input class="cell cell-ticker" data-row="${i}" data-field="ticker" value="${esc(row.ticker)}"
+        placeholder="PETR4" aria-label="Ticker da linha ${i + 1}" spellcheck="false" autocomplete="off"></td>
+      <td><select class="cell" data-row="${i}" data-field="class" aria-label="Classe da linha ${i + 1}">
+        ${POS_CLASSES.map((k) => `<option value="${k}" ${row.class === k ? "selected" : ""}>${CLASS_LABEL[k]}</option>`).join("")}
+      </select></td>
+      <td><input class="cell num" type="number" step="any" min="0" inputmode="decimal"
+        data-row="${i}" data-field="qty" value="${esc(row.qty)}" aria-label="Quantidade da linha ${i + 1}"></td>
+      <td><input class="cell num" type="number" step="any" min="0" inputmode="decimal"
+        data-row="${i}" data-field="avg_price" value="${esc(row.avg_price)}" aria-label="Preço médio da linha ${i + 1}"></td>
+      <td><select class="cell" data-row="${i}" data-field="currency" aria-label="Moeda da linha ${i + 1}">
+        ${POS_CURRENCIES.map((k) => `<option value="${k}" ${row.currency === k ? "selected" : ""}>${k}</option>`).join("")}
+      </select></td>
+      <td class="data-actions"><button class="icon-btn" data-row-remove="${i}" aria-label="Remover linha ${i + 1}" title="Remover">✕</button></td>
+    </tr>`).join("");
+}
+
+function updateDataStatus() {
+  const el = $("#data-status");
+  if (!el) return;
+  const s = state.dados;
+  if (!s.available) {
+    el.className = "hint neg";
+    el.textContent = s.error || "editor offline";
+    return;
+  }
+  if (s.error) {
+    el.className = "hint neg";
+    el.textContent = s.error;
+    return;
+  }
+  if (s.busy) {
+    el.className = "hint";
+    el.textContent = "recalculando…";
+    return;
+  }
+  const count = `${s.rows.length} ${s.rows.length === 1 ? "posição" : "posições"}`;
+  const stateMsg = s.dirty
+    ? "alterações não salvas"
+    : s.local ? "salvo neste navegador" : "usando data/portfolio.csv";
+  el.className = "hint" + (s.message ? " pos" : "");
+  el.textContent = s.message || count + " · " + stateMsg;
+}
+
+function renderData() {
+  const s = state.dados;
+  const canSave = s.available && !s.busy;
+
+  $("#data-editor").innerHTML = `
+    <div class="panel-title">
+      <h2>Posições da carteira</h2>
+      <div class="data-buttons">
+        <span class="hint" id="data-status"></span>
+        <button class="btn" data-row-add ${s.available ? "" : "disabled"}>Adicionar</button>
+        <button class="btn primary" data-data-save ${canSave ? "" : "disabled"}>
+          ${s.busy ? "Recalculando…" : "Salvar"}
+        </button>
+      </div>
+    </div>
+    <div class="data-scroll">
+      <table class="data-table">
+        <thead><tr>
+          <th>Ativo</th>
+          <th>Classe</th>
+          <th class="num">Quantidade</th>
+          <th class="num">Preço médio</th>
+          <th>Moeda</th>
+          <th></th>
+        </tr></thead>
+        <tbody>${dataRowsHtml()}</tbody>
+      </table>
+    </div>`;
+  updateDataStatus();
+}
+
+async function initData() {
+  const s = state.dados;
+  let out;
+  try {
+    out = await fetchPortfolio();
+  } catch (err) {
+    s.available = false;
+    s.error = "Editor indisponível: " + err.message;
+    s.rows = [];
+    return;
+  }
+  s.available = true;
+  s.rows = out.rows;
+  const stored = localRows();
+  if (!stored) return;
+  try {
+    const res = await postPortfolio({ mode: "preview", rows: stored });
+    s.rows = res.rows;
+    s.local = true;
+    state.data = res.payload;
+  } catch {
+    s.message = "carteira salva no navegador inválida — usando data/portfolio.csv";
+  }
+}
+
+async function saveData() {
+  const s = state.dados;
+  if (s.busy || !s.available) return;
+  s.busy = true;
+  s.error = "";
+  s.message = "";
+  renderData();
+  try {
+    const res = await postPortfolio({ mode: "preview", rows: s.rows });
+    s.rows = res.rows;
+    s.dirty = false;
+    s.local = true;
+    saveLocalRows(res.rows);
+    s.message = "aplicado e salvo neste navegador";
+    applyPayload(res.payload);
+  } catch (err) {
+    s.error = err.message;
+  } finally {
+    s.busy = false;
+    renderData();
+  }
+}
+
+function addDataRow() {
+  const s = state.dados;
+  s.rows.push({ ticker: "", class: "acao", qty: "", avg_price: "", currency: "BRL" });
+  s.dirty = true;
+  s.error = "";
+  s.message = "";
+  renderData();
+  const inputs = document.querySelectorAll('#data-editor [data-field="ticker"]');
+  inputs[inputs.length - 1]?.focus();
+}
+
+function removeDataRow(index) {
+  const s = state.dados;
+  s.rows.splice(index, 1);
+  s.dirty = true;
+  s.error = "";
+  s.message = "";
+  renderData();
+}
+
+function updateDataCell(target) {
+  const s = state.dados;
+  const row = s.rows[Number(target.dataset.row)];
+  if (!row || !target.dataset.field) return;
+  row[target.dataset.field] = target.value;
+  s.dirty = true;
+  s.error = "";
+  s.message = "";
+  updateDataStatus();
+}
+
 /* ---------- navegação ---------- */
 
 function setView(view) {
   state.view = view;
-  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  document.querySelectorAll(".tabs button").forEach((b) => {
+    const on = b.dataset.view === view;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", String(on));
+    b.tabIndex = on ? 0 : -1;
+  });
+  if (view === "home") document.querySelector(".tabs button").tabIndex = 0;
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
-  if (location.hash !== "#" + view) history.replaceState(null, "", "#" + view);
-  if (view === "ativos") requestAnimationFrame(() => chartInstance?.resize());
-  if (view === "carteira") requestAnimationFrame(() => breakdownChart?.resize());
+  const wanted = view === "home" ? "" : "#" + view;
+  if (location.hash !== wanted) {
+    const url = view === "home" ? location.pathname + location.search : wanted;
+    history.replaceState(null, "", url);
+  }
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  requestAnimationFrame(() => {
+    chartInstance?.resize();
+    breakdownChart?.resize();
+    binanceChart?.resize();
+  });
 }
 
 function openAsset(ticker) {
@@ -801,6 +1352,17 @@ function openAsset(ticker) {
 
 function bindEvents() {
   document.addEventListener("click", (ev) => {
+    if (state.combo.open && !ev.target.closest("#asset-picker")) closeCombo();
+
+    const comboOpt = ev.target.closest("[data-combo-option]");
+    if (comboOpt) return chooseCombo(comboOpt.dataset.comboOption);
+
+    const brand = ev.target.closest(".brand");
+    if (brand) {
+      ev.preventDefault();
+      return setView("home");
+    }
+
     const tab = ev.target.closest("[data-view]");
     if (tab) return setView(tab.dataset.view);
 
@@ -826,14 +1388,37 @@ function bindEvents() {
       return renderScanner(state.data);
     }
 
+    if (ev.target.closest("[data-row-add]")) return addDataRow();
+
+    const rowRemove = ev.target.closest("[data-row-remove]");
+    if (rowRemove) return removeDataRow(Number(rowRemove.dataset.rowRemove));
+
+    if (ev.target.closest("[data-data-save]")) return saveData();
+
     const breakdown = ev.target.closest("[data-breakdown]");
     if (breakdown) {
       state.breakdown = breakdown.dataset.breakdown;
       return renderBreakdownChart(state.data);
     }
+
+    const period = ev.target.closest("[data-period]");
+    if (period) {
+      state.period = period.dataset.period;
+      return renderAssetChart(state.data.assets[state.asset]);
+    }
+  });
+
+  document.addEventListener("focusin", (ev) => {
+    if (ev.target.id === "asset-search" && !state.combo.open) openCombo();
   });
 
   document.addEventListener("input", (ev) => {
+    const cell = ev.target.closest("#data-editor [data-field]");
+    if (cell) return updateDataCell(cell);
+    if (ev.target.id === "asset-search") {
+      if (!state.combo.open) openCombo();
+      return filterCombo(ev.target.value);
+    }
     if (ev.target.id === "scan-q") {
       state.filter.q = ev.target.value;
       const pos = ev.target.selectionStart;
@@ -845,8 +1430,18 @@ function bindEvents() {
   });
 
   document.addEventListener("change", (ev) => {
+    const cell = ev.target.closest("#data-editor [data-field]");
+    if (cell) return updateDataCell(cell);
     if (ev.target.id === "scan-200") {
       state.filter.above200 = ev.target.checked;
+      renderScanner(state.data);
+    }
+    if (ev.target.id === "scan-trend") {
+      state.filter.trend = ev.target.value;
+      renderScanner(state.data);
+    }
+    if (ev.target.id === "scan-score") {
+      state.filter.minScore = Number(ev.target.value);
       renderScanner(state.data);
     }
     if (ev.target.id === "binance-dust") {
@@ -858,46 +1453,93 @@ function bindEvents() {
   window.addEventListener("resize", () => {
     chartInstance?.resize();
     breakdownChart?.resize();
+    binanceChart?.resize();
   });
 
   window.addEventListener("hashchange", () => {
-    const view = location.hash.replace("#", "");
-    if (["carteira", "binance", "ativos", "scanner"].includes(view) && view !== state.view) setView(view);
+    const view = location.hash.replace("#", "") || "home";
+    if (VIEWS.includes(view) && (view !== state.view || view === "home")) setView(view);
   });
 
   document.addEventListener("keydown", (ev) => {
+    if (ev.target.id === "asset-search") {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        return moveCombo(1);
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        return moveCombo(-1);
+      }
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        return chooseCombo(comboOptions()[state.combo.active]?.dataset.comboOption);
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        return closeCombo();
+      }
+      if (ev.key === "Tab") return closeCombo();
+    }
     if (ev.target.matches("input, textarea")) return;
-    const map = { 1: "carteira", 2: "binance", 3: "ativos", 4: "scanner" };
+    const tab = ev.target.closest('[role="tab"]');
+    if (tab) {
+      const tabs = [...document.querySelectorAll('[role="tab"]')];
+      const i = tabs.indexOf(tab);
+      const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[ev.key];
+      if (next != null) {
+        ev.preventDefault();
+        const target = tabs[(next + tabs.length) % tabs.length];
+        target.focus();
+        return setView(target.dataset.view);
+      }
+    }
+    const map = { 1: "carteira", 2: "binance", 3: "ativos", 4: "scanner", 5: "dados" };
     if (map[ev.key]) setView(map[ev.key]);
   });
 }
 
 /* ---------- boot ---------- */
 
+function renderAll() {
+  const d = state.data;
+  if (!d.assets[state.asset]) state.asset = Object.keys(d.assets)[0];
+  renderMeta(d);
+  renderHome(d);
+  renderHero(d);
+  renderPositions(d);
+  renderPortScenarios(d);
+  renderPortfolioDetail(d);
+  renderBinance(d);
+  renderAsset(d);
+  renderScanner(d);
+  renderData();
+}
+
+function applyPayload(d) {
+  state.data = d;
+  renderAll();
+}
+
 async function init() {
   try {
     const resp = await fetch("data.json?v=" + Date.now());
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const d = await resp.json();
-    state.data = d;
-    state.asset = Object.keys(d.assets)[0];
-
-    renderMeta(d);
-    renderHero(d);
-    renderPositions(d);
-    renderPortScenarios(d);
-    renderPortfolioDetail(d);
-    renderBinance(d);
-    renderAsset(d);
-    renderScanner(d);
+    state.data = await resp.json();
+    state.asset = Object.keys(state.data.assets)[0];
+    await initData();
+    renderAll();
     bindEvents();
 
     const hash = location.hash.replace("#", "");
-    if (["carteira", "binance", "ativos", "scanner"].includes(hash)) setView(hash);
+    setView(VIEWS.includes(hash) ? hash : "home");
+    document.body.classList.add("ready");
   } catch (err) {
-    $("#hero").innerHTML = `<div class="empty">
-      Não foi possível carregar <code>data.json</code>.<br>
-      Rode <code>uv run stonks build</code> e recarregue. (${err.message})
+    document.body.classList.add("ready");
+    $("#hero").innerHTML = `<div class="empty-state">
+      <b>Não foi possível carregar os dados</b>
+      <p>Rode <code>uv run stonks build</code> e recarregue a página.</p>
+      <p class="faint">${err.message}</p>
     </div>`;
   }
 }

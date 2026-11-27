@@ -3,5 +3,6 @@
 __pycache__/
 *.pyc
 data/cache/
+data/portfolio.csv
 web/data.json
 .DS_Store

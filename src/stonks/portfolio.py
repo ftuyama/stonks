@@ -2,28 +2,98 @@
 from __future__ import annotations
 
 import csv
+import math
+import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from . import analytics
-from .config import DATA
+from .config import PORTFOLIO, PORTFOLIO_EXAMPLE
+
+COLUMNS = ("ticker", "class", "qty", "avg_price", "currency")
+CLASSES = {"acao", "etf", "crypto", "cash"}
+CURRENCIES = {"BRL", "USDT"}
+_TICKER = re.compile(r"[A-Z0-9.\-]{1,15}")
+
+
+def read_positions(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8-sig") as fh:
+        rows = list(csv.DictReader(fh))
+    return [_position(row, i) for i, row in enumerate(rows, 1)]
 
 
 def load_positions() -> list[dict]:
-    path = DATA / "portfolio.csv"
-    with path.open() as fh:
-        rows = list(csv.DictReader(fh))
-    return [
-        {
-            "ticker": r["ticker"].strip(),
-            "class": r["class"].strip(),
-            "qty": float(r["qty"]),
-            "avg_price": float(r["avg_price"]),
-            "currency": r["currency"].strip(),
-        }
-        for r in rows
-    ]
+    """portfolio.csv é a carteira do usuário; sem ele, usa o exemplo commitado."""
+    return read_positions(PORTFOLIO if PORTFOLIO.exists() else PORTFOLIO_EXAMPLE)
+
+
+def load_example() -> list[dict]:
+    return read_positions(PORTFOLIO_EXAMPLE)
+
+
+def source_name() -> str:
+    return PORTFOLIO.name if PORTFOLIO.exists() else PORTFOLIO_EXAMPLE.name
+
+
+def write_positions(rows: list[dict]) -> None:
+    with PORTFOLIO.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=COLUMNS, lineterminator="\n")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({**row, "qty": _csv_number(row["qty"]), "avg_price": _csv_number(row["avg_price"])})
+
+
+def _csv_number(value: float) -> str:
+    """Mantém o CSV editável à mão: 300 em vez de 300.0."""
+    return f"{float(value):.10g}"
+
+
+def normalize(rows) -> list[dict]:
+    """Valida as linhas editadas no painel antes de gravar ou recalcular."""
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("a carteira precisa de ao menos uma posição")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for i, row in enumerate(rows, 1):
+        pos = _position(row, i)
+        if pos["ticker"] in seen:
+            raise ValueError(f"linha {i}: {pos['ticker']} aparece mais de uma vez")
+        seen.add(pos["ticker"])
+        out.append(pos)
+    return out
+
+
+def _position(row: dict, line: int) -> dict:
+    if not isinstance(row, dict):
+        raise ValueError(f"linha {line}: formato inválido")
+    ticker = str(row.get("ticker") or "").strip().upper()
+    if not _TICKER.fullmatch(ticker):
+        raise ValueError(f"linha {line}: ticker inválido")
+    klass = str(row.get("class") or "").strip().lower()
+    if klass not in CLASSES:
+        raise ValueError(f"linha {line}: classe deve ser uma de {', '.join(sorted(CLASSES))}")
+    currency = str(row.get("currency") or "").strip().upper()
+    if currency not in CURRENCIES:
+        raise ValueError(f"linha {line}: moeda deve ser BRL ou USDT")
+    return {
+        "ticker": ticker,
+        "class": klass,
+        "qty": _number(row.get("qty"), f"linha {line}: quantidade inválida"),
+        "avg_price": _number(row.get("avg_price"), f"linha {line}: preço médio inválido"),
+        "currency": currency,
+    }
+
+
+def _number(value, message: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(message)
+    return number
 
 
 def build(rows: list[dict], market: dict, ptax: float, returns: dict[str, pd.Series]) -> dict:
@@ -72,6 +142,8 @@ def build(rows: list[dict], market: dict, ptax: float, returns: dict[str, pd.Ser
 
     port_returns = _portfolio_returns(positions, series)
     risk = _risk(port_returns, positions, total_value)
+    # scenarios() espera uma série de preços: usa o equity sintético da carteira.
+    equity = (1.0 + port_returns.fillna(0.0)).cumprod()
 
     allocation = _allocation(positions, "class")
     by_asset = _allocation(positions, "ticker")
@@ -95,7 +167,7 @@ def build(rows: list[dict], market: dict, ptax: float, returns: dict[str, pd.Ser
         "by_asset": by_asset,
         "currency": currency,
         "exposure": {"crypto": round(crypto_weight, 1), "usd_linked": round(usd_linked, 1)},
-        "scenarios": analytics.horizon_cards(analytics.scenarios(pd.Series(port_returns)), total_value),
+        "scenarios": analytics.horizon_cards(analytics.scenarios(equity), total_value),
     }
 
 
@@ -121,7 +193,7 @@ def _portfolio_returns(positions: list[dict], series: dict[str, pd.Series]) -> p
 
 def _risk(port_returns: pd.Series, positions: list[dict], total_value: float) -> dict:
     rets = port_returns.dropna()
-    if rets.empty:
+    if len(rets) < 2:
         return {}
     equity = (1 + rets).cumprod()
     dd = (equity / equity.cummax() - 1).min() * 100

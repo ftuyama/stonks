@@ -3,100 +3,280 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#08090c">
   <title>Stonks</title>
   <link rel="stylesheet" href="theme.css">
   <script src="vendor/echarts.min.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
-  <div class="shell">
-    <header class="top">
-      <div class="brand">
+  <div class="loader" id="loader" aria-hidden="true"></div>
+  <a class="skip" href="#main">Pular para o conteúdo</a>
+
+  <header class="top">
+    <div class="top-inner">
+      <a class="brand" href="#home" aria-label="Página inicial do Stonks">
         <span class="glyph"></span>
         <span class="wordmark">STONKS</span>
         <span class="badge" id="source-badge">—</span>
-      </div>
-      <div class="meta" id="meta"></div>
-    </header>
+      </a>
 
+      <nav class="tabs" id="tabs" role="tablist" aria-label="Seções do painel">
+        <button role="tab" id="tab-carteira" aria-controls="view-carteira" aria-selected="false" data-view="carteira">
+          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <rect x="1.5" y="3.5" width="13" height="10" rx="2.5"/>
+            <path d="M10.5 7h4v3.5h-4a1.75 1.75 0 0 1 0-3.5Z"/>
+          </svg>
+          Carteira
+        </button>
+        <button role="tab" id="tab-binance" aria-controls="view-binance" aria-selected="false" tabindex="-1" data-view="binance">
+          <svg class="tab-icon brand-binance" viewBox="0 0 16 16" fill="#F0B90B" aria-hidden="true">
+            <path d="M8 5.1 10.9 8 8 10.9 5.1 8Z"/>
+            <path d="M8 0.5 9.7 2.2 8 3.9 6.3 2.2Z"/>
+            <path d="M8 12.1 9.7 13.8 8 15.5 6.3 13.8Z"/>
+            <path d="M0.5 8 2.2 6.3 3.9 8 2.2 9.7Z"/>
+            <path d="M12.1 8 13.8 6.3 15.5 8 13.8 9.7Z"/>
+          </svg>
+          Binance
+        </button>
+        <button role="tab" id="tab-ativos" aria-controls="view-ativos" aria-selected="false" tabindex="-1" data-view="ativos">
+          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <path d="M2 2v12h12"/>
+            <polyline points="4.5 10.5 7 7.5 9 9 12 4.5"/>
+          </svg>
+          Ativos
+        </button>
+        <button role="tab" id="tab-scanner" aria-controls="view-scanner" aria-selected="false" tabindex="-1" data-view="scanner">
+          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <circle cx="8" cy="8" r="6"/>
+            <path d="M8 8 12.2 3.8"/>
+            <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>
+          </svg>
+          Scanner
+        </button>
+        <button role="tab" id="tab-dados" aria-controls="view-dados" aria-selected="false" tabindex="-1" data-view="dados">
+          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <ellipse cx="8" cy="3.7" rx="5.4" ry="2"/>
+            <path d="M2.6 3.7v8.6c0 1.1 2.4 2 5.4 2s5.4-.9 5.4-2V3.7"/>
+            <path d="M2.6 8c0 1.1 2.4 2 5.4 2s5.4-.9 5.4-2"/>
+          </svg>
+          Dados
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <div class="status" id="meta"></div>
     <div class="notice" id="notice" hidden></div>
 
-    <section class="hero" id="hero"></section>
+    <main id="main">
+      <section id="view-home" class="view landing active" role="region" aria-label="Início" tabindex="0">
+        <div class="landing-hero">
+          <div class="landing-copy">
+            <span class="landing-eyebrow"><i></i>Painel local · B3 + cripto</span>
+            <h1>Sua carteira inteira.<br><span class="grad">Do saldo ao porquê.</span></h1>
+            <p class="landing-lead">
+              Posições, resultado, risco e cenários em um painel que roda na sua máquina.
+              Sem login, sem nuvem: você edita a carteira e vê os números mudarem na hora.
+            </p>
+            <div class="landing-actions">
+              <button class="btn primary landing-cta" data-view="carteira">Abrir o painel →</button>
+              <button class="btn landing-cta" data-view="scanner">Explorar o scanner</button>
+            </div>
+            <div class="landing-stats" id="home-stats" aria-live="polite"></div>
+          </div>
 
-    <nav class="tabs" id="tabs">
-      <button data-view="carteira" class="active">
-        <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
-          <rect x="1.5" y="3.5" width="13" height="10" rx="2.5"/>
-          <path d="M10.5 7h4v3.5h-4a1.75 1.75 0 0 1 0-3.5Z"/>
-        </svg>
-        Carteira
-      </button>
-      <button data-view="binance">
-        <svg class="tab-icon brand-binance" viewBox="0 0 16 16" fill="#F0B90B" aria-hidden="true">
-          <path d="M8 5.1 10.9 8 8 10.9 5.1 8Z"/>
-          <path d="M8 0.5 9.7 2.2 8 3.9 6.3 2.2Z"/>
-          <path d="M8 12.1 9.7 13.8 8 15.5 6.3 13.8Z"/>
-          <path d="M0.5 8 2.2 6.3 3.9 8 2.2 9.7Z"/>
-          <path d="M12.1 8 13.8 6.3 15.5 8 13.8 9.7Z"/>
-        </svg>
-        Binance
-      </button>
-      <button data-view="ativos">
-        <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
-          <path d="M2 2v12h12"/>
-          <polyline points="4.5 10.5 7 7.5 9 9 12 4.5"/>
-        </svg>
-        Ativos
-      </button>
-      <button data-view="scanner">
-        <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
-          <circle cx="8" cy="8" r="6"/>
-          <path d="M8 8 12.2 3.8"/>
-          <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>
-        </svg>
-        Scanner
-      </button>
-    </nav>
-
-    <main>
-      <section id="view-carteira" class="view active">
-        <div class="panel" id="positions"></div>
-        <div class="split">
-          <div class="panel" id="portfolio-detail"></div>
-          <aside class="panel" id="port-scenarios"></aside>
+          <figure class="landing-preview" aria-label="Prévia do painel">
+            <div class="preview-panel">
+              <div class="preview-bar"><i></i><i></i><i></i><span>stonks · prévia</span></div>
+              <div class="preview-body" id="home-preview"></div>
+            </div>
+          </figure>
         </div>
+
+        <section class="landing-section">
+          <div class="landing-section-head">
+            <span class="label">O que tem dentro</span>
+            <h2>Do patrimônio ao motivo.</h2>
+            <p>Cada número do painel responde uma pergunta prática sobre a sua carteira.</p>
+          </div>
+          <div class="feature-grid">
+            <article class="feature-card">
+              <span class="feature-icon">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                  <rect x="1.5" y="3.5" width="13" height="10" rx="2.5"/>
+                  <path d="M10.5 7h4v3.5h-4a1.75 1.75 0 0 1 0-3.5Z"/>
+                </svg>
+              </span>
+              <h3>Carteira e P&amp;L</h3>
+              <p>Posições da B3 e cripto com preço médio, resultado desde o custo, variação do dia, alocação por classe e exposição em reais.</p>
+            </article>
+            <article class="feature-card">
+              <span class="feature-icon">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                  <path d="M2 13 5.5 8l3 2.5L13 3"/>
+                  <path d="M9.5 3H13v3.5"/>
+                </svg>
+              </span>
+              <h3>Risco sem achismo</h3>
+              <p>Volatilidade anualizada, queda máxima, VaR de 95% para um dia e concentração (HHI) calculados sobre os retornos históricos com os pesos atuais.</p>
+            </article>
+            <article class="feature-card">
+              <span class="feature-icon">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                  <circle cx="8" cy="8" r="6"/>
+                  <path d="M8 8 12.2 3.8"/>
+                  <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>
+                </svg>
+              </span>
+              <h3>Score e regime</h3>
+              <p>Nota de 0 a 100 por ativo — tendência, momentum, valor e qualidade — e um regime Alta/Baixa/Lateral que só aparece quando os sinais concordam.</p>
+            </article>
+            <article class="feature-card">
+              <span class="feature-icon">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                  <path d="M2 8h12M8 2v12"/>
+                  <circle cx="8" cy="8" r="6"/>
+                </svg>
+              </span>
+              <h3>Cenários por horizonte</h3>
+              <p>Faixas P10/P50/P90 dos retornos históricos em 3, 7, 15, 30 e 90 dias, com a probabilidade de alta de cada janela. Passado, não previsão.</p>
+            </article>
+            <article class="feature-card">
+              <span class="feature-icon">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                  <path d="M2 2v12h12"/>
+                  <polyline points="4.5 10.5 7 7.5 9 9 12 4.5"/>
+                </svg>
+              </span>
+              <h3>Scanner de 68 ativos</h3>
+              <p>Ibovespa, ETFs e cripto lado a lado com retornos, RSI, distância da máxima, tendência, fundamentos e filtros rápidos.</p>
+            </article>
+            <article class="feature-card">
+              <span class="feature-icon">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                  <ellipse cx="8" cy="3.7" rx="5.4" ry="2"/>
+                  <path d="M2.6 3.7v8.6c0 1.1 2.4 2 5.4 2s5.4-.9 5.4-2V3.7"/>
+                  <path d="M2.6 8c0 1.1 2.4 2 5.4 2s5.4-.9 5.4-2"/>
+                </svg>
+              </span>
+              <h3>Binance somente leitura</h3>
+              <p>Saldos spot com preço médio estimado e curva de 60 dias, usando uma chave de leitura. Fica separado da carteira do CSV.</p>
+            </article>
+          </div>
+        </section>
+
+        <section class="landing-section">
+          <div class="landing-section-head">
+            <span class="label">Como funciona</span>
+            <h2>Python gera os dados.<br>O navegador só desenha.</h2>
+            <p>Um processo local monta um único <code>data.json</code>; a página é HTML/CSS/JS puro, sem build de front-end e sem chamadas externas no navegador.</p>
+          </div>
+          <ol class="steps">
+            <li>
+              <span class="step-n">01</span>
+              <b>Defina a carteira</b>
+              <p>Edite <code>data/portfolio.csv</code> ou use o editor da aba Dados. Ticker, classe, quantidade, preço médio e moeda.</p>
+            </li>
+            <li>
+              <span class="step-n">02</span>
+              <b>Rode o motor</b>
+              <p><code>uv run stonks serve</code> busca ou simula os preços, calcula indicadores e grava <code>web/data.json</code>.</p>
+            </li>
+            <li>
+              <span class="step-n">03</span>
+              <b>Leia o painel</b>
+              <p>Abra <code>127.0.0.1:8787</code>. Tudo é servido da sua máquina; seu dinheiro não sai dela.</p>
+            </li>
+          </ol>
+        </section>
+
+        <section class="landing-note">
+          <span class="feature-icon note-icon">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M8 1.8 13 4v4.2c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4Z"/>
+              <path d="m5.8 8 1.5 1.5L10.3 6"/>
+            </svg>
+          </span>
+          <div>
+            <h2>Privado por padrão</h2>
+            <p>O modo simulado funciona sem rede. No modo <code>--live</code>, só APIs públicas (Yahoo, Binance, BCB) e, se você configurar, a Binance com chave de leitura. Sem cadastro, sem telemetria. Nada aqui é recomendação de investimento.</p>
+          </div>
+        </section>
       </section>
 
-      <section id="view-binance" class="view">
-        <div class="panel" id="binance-summary"></div>
+      <section id="view-carteira" class="view" role="tabpanel" aria-labelledby="tab-carteira" tabindex="0">
+        <section class="hero" id="hero">
+          <div class="hero-main">
+            <div class="sk sk-label"></div>
+            <div class="sk sk-value"></div>
+            <div class="sk sk-line"></div>
+          </div>
+          <div class="hero-stats">
+            <div class="sk sk-tile"></div>
+            <div class="sk sk-tile"></div>
+            <div class="sk sk-tile"></div>
+            <div class="sk sk-tile"></div>
+          </div>
+        </section>
+        <div class="panel" id="positions"></div>
+        <div class="panel" id="portfolio-detail"></div>
+        <div class="panel" id="port-scenarios"></div>
+      </section>
+
+      <section id="view-binance" class="view" role="tabpanel" aria-labelledby="tab-binance" tabindex="0">
+        <section class="account-hero" id="binance-summary"></section>
         <div class="panel" id="binance-holdings"></div>
       </section>
 
-      <section id="view-ativos" class="view">
-        <div class="chips" id="asset-chips"></div>
+      <section id="view-ativos" class="view" role="tabpanel" aria-labelledby="tab-ativos" tabindex="0">
+        <div id="asset-chips"></div>
         <div class="panel" id="asset-head"></div>
         <div class="panel" id="asset-chart-panel">
-          <div class="panel-title">
-            <h2>Preço</h2>
-            <span class="hint">
-              <span style="color:#7dd3fc">— SMA50</span>
-              <span style="color:#a78bfa">— SMA200</span>
-              <span style="color:rgba(125,211,252,.45)">▮ cenário P10–P90</span>
-            </span>
+          <div class="panel-title chart-title">
+            <div>
+              <h2>Preço</h2>
+              <span class="hint">histórico de fechamento e faixa histórica de retornos</span>
+            </div>
+            <div class="chart-tools">
+              <div class="legend">
+                <span><i style="background:#7dd3fc"></i>SMA 50</span>
+                <span><i style="background:#a78bfa"></i>SMA 200</span>
+                <span><i class="band"></i>Faixa P10–P90</span>
+              </div>
+              <div class="seg periods" role="group" aria-label="Período do gráfico">
+                <button data-period="1m">1M</button>
+                <button data-period="3m">3M</button>
+                <button data-period="6m" class="active">6M</button>
+                <button data-period="1y">1A</button>
+                <button data-period="all">Tudo</button>
+              </div>
+              <a class="tv-link" id="tv-link" target="_blank" rel="noopener noreferrer">
+                <svg class="tv-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M15.8654 8.2789c0 1.3541-1.0978 2.4519-2.452 2.4519-1.354 0-2.4519-1.0978-2.4519-2.452 0-1.354 1.0978-2.4518 2.452-2.4518 1.3541 0 2.4519 1.0977 2.4519 2.4519zM9.75 6H0v4.9038h4.8462v7.2692H9.75Zm8.5962 0H24l-5.1058 12.173h-5.6538z"/>
+                </svg>
+                TradingView
+              </a>
+            </div>
           </div>
-          <div id="asset-chart" style="height:410px"></div>
+          <div id="asset-chart" class="asset-chart"></div>
         </div>
         <div id="asset-cards"></div>
       </section>
 
-      <section id="view-scanner" class="view">
+      <section id="view-scanner" class="view" role="tabpanel" aria-labelledby="tab-scanner" tabindex="0">
+        <div class="scan-stats" id="scanner-summary"></div>
         <div class="toolbar" id="scanner-toolbar"></div>
         <div class="panel" id="scanner-table"></div>
+      </section>
+
+      <section id="view-dados" class="view" role="tabpanel" aria-labelledby="tab-dados" tabindex="0">
+        <div class="panel" id="data-editor"></div>
       </section>
     </main>
 
     <footer>
-      <span>Cenários são distribuições históricas, não previsões. Nada aqui é recomendação de investimento.</span>
       <span id="generated"></span>
     </footer>
   </div>

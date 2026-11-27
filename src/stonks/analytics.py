@@ -50,6 +50,7 @@ def metrics(df: pd.DataFrame) -> dict:
         "day_change": round(float(rets.iloc[-1]) * 100, 2),
         "ret_7d": round(ret(5), 2),
         "ret_30d": round(ret(21), 2),
+        "ret_90d": round(ret(63), 2),
         "ret_365d": round(ret(252), 2),
         "high52": round(high52, 2),
         "low52": round(low52, 2),
@@ -117,7 +118,7 @@ def score(m: dict, fund: dict | None) -> dict:
         add("NPL < 4%", 3 if npl and npl < 4 else 0, 3, f"NPL {npl}%" if npl else "—", npl is not None)
     else:
         z = m["zscore200"]
-        add("desconto vs SMA200", 12 if z < -1 else (8 if z < -0.3 else (4 if z < 0.7 else 0)), 10,
+        add("desconto vs SMA200", 10 if z < -1 else (7 if z < -0.3 else (3 if z < 0.7 else 0)), 10,
             f"z-score {z:+.2f}")
         add("proximidade do topo", 8 if m["dd_from_high"] > -10 else 2, 10,
             f"{m['dd_from_high']:+.1f}% da máxima de 52 semanas")

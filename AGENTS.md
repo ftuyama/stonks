@@ -22,11 +22,11 @@ conferindo a saída/servindo a página.
 - `src/stonks/analytics.py` — indicadores, regime, score, cenários
 - `src/stonks/portfolio.py` — posições, P&L, alocação, risco
 - `src/stonks/build.py` — monta o payload de `web/data.json`
-- `src/stonks/cli.py` — `build` | `serve`
+- `src/stonks/cli.py` — `build` | `serve`; API local `GET/POST /api/portfolio` da aba Dados
 - `src/stonks/config.py` — paths e leitura manual do `.env`
 - `src/stonks/cache.py` — cache dos JSONs em `data/cache/` (TTL 1 h)
-- `web/` — `index.html`, `theme.css`, `app.js`; `app.js` é o grosso (≈680 linhas)
-- `data/` — `portfolio.csv` e `universe.csv` são entrada editável; `cache/` e `web/data.json` são gerados (gitignored)
+- `web/` — `index.html`, `theme.css`, `app.js`; `app.js` concentra a UI
+- `data/` — `portfolio.csv` (local, gitignored; cai para `portfolio.example.csv`) e `universe.csv` são entrada editável; `cache/` e `web/data.json` são gerados (gitignored)
 
 ## Convenções
 
@@ -36,4 +36,6 @@ conferindo a saída/servindo a página.
 - Sempre preserve o modo `mock` funcionando: é o padrão e não pode depender de rede.
 - Campos ausentes em vez de zeros falsos (score ignora componente sem dado).
 - Cripto usa PTAX para converter para BRL; `class` ∈ `acao`, `etf`, `crypto`, `cash`.
+- A aba Dados é só o editor da carteira (`portfolio.csv` como carga inicial), com as linhas
+  salvas no `localStorage` do navegador e recálculo pelo `serve`. O editor não grava no CSV.
 - Não adicione dependências de front-end, bundler ou CDN: o ECharts já está vendorizado.
