@@ -1,0 +1,69 @@
+ticker,class,name
+ABEV3,acao,Ambev
+B3SA3,acao,B3
+BBAS3,acao,Banco do Brasil
+BBDC4,acao,Bradesco
+BBSE3,acao,BB Seguridade
+BPAC11,acao,BTG Pactual
+BRFS3,acao,BRF
+CCRO3,acao,CCR
+CMIG4,acao,Cemig
+CPFE3,acao,CPFL Energia
+CSAN3,acao,Cosan
+CSNA3,acao,CSN
+CYRE3,acao,Cyrela
+EGIE3,acao,Engie Brasil
+ELET3,acao,Eletrobras
+EMBR3,acao,Embraer
+ENEV3,acao,Eneva
+EQTL3,acao,Equatorial
+GGBR4,acao,Gerdau
+HAPV3,acao,Hapvida
+ITSA4,acao,Itausa
+ITUB4,acao,Itau Unibanco
+KLBN11,acao,Klabin
+LREN3,acao,Lojas Renner
+MGLU3,acao,Magazine Luiza
+MRFG3,acao,Marfrig
+MULT3,acao,Multiplan
+PETR3,acao,Petrobras PN
+PETR4,acao,Petrobras
+PRIO3,acao,Prio
+RADL3,acao,Raia Drogasil
+RAIL3,acao,Rumo
+RDOR3,acao,Rede D'Or
+RENT3,acao,Localiza
+SANB11,acao,Santander Brasil
+SBSP3,acao,Sabesp
+SUZB3,acao,Suzano
+TAEE11,acao,Taesa
+TOTS3,acao,Totvs
+UGPA3,acao,Ultrapar
+VALE3,acao,Vale
+VIVT3,acao,Telefonica Brasil
+WEGE3,acao,WEG
+NTCO3,acao,Natura
+AZUL4,acao,Azul
+CVCB3,acao,CVC
+USIM5,acao,Usiminas
+IVVB11,etf,S&P 500
+GOLD11,etf,Ouro
+BOVA11,etf,Ibovespa
+SMAL11,etf,Small Caps
+XINA11,etf,China
+HASH11,etf,Cripto
+NASD11,etf,Nasdaq 100
+SPXI11,etf,S&P 500 (SPXI)
+B5P211,etf,IMA-B 5+
+BTCUSDT,crypto,Bitcoin
+ETHUSDT,crypto,Ethereum
+SOLUSDT,crypto,Solana
+BNBUSDT,crypto,BNB
+XRPUSDT,crypto,XRP
+ADAUSDT,crypto,Cardano
+DOGEUSDT,crypto,Dogecoin
+AVAXUSDT,crypto,Avalanche
+LINKUSDT,crypto,Chainlink
+DOTUSDT,crypto,Polkadot
+LTCUSDT,crypto,Litecoin
+TRXUSDT,crypto,Tron
