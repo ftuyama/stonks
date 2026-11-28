@@ -27,6 +27,13 @@ visível na página. `--live` usa Yahoo Finance (B3), `data-api.binance.vision` 
 BCB (PTAX) e alternative.me (Fear & Greed) — todas sem chave. A primeira execução ao vivo
 leva ~90 s; depois o cache de 1 h em `data/cache/` acelera.
 
+## Site público
+
+https://ftuyama.github.io/stonks/ é publicado pelo GitHub Pages via
+`.github/workflows/pages.yml`, que roda `uv run stonks build` (mock) e publica `web/`.
+Sem `.env` no CI, o site mostra sempre dados simulados; a aba Dados fica indisponível
+porque a API de recálculo só existe no `serve` local. Um push no `main` republica.
+
 ## Carteira
 
 A carteira é montada na aba **Dados** do painel e fica salva no `localStorage` deste
