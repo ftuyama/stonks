@@ -22,7 +22,7 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v9
       # Sem .env no CI, o build cai no modo mock (determinístico, sem rede).
       - run: uv sync --frozen
       - run: uv run stonks build
