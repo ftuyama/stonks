@@ -1,57 +1,34 @@
 """Carteira: posições, P&L, alocação e risco."""
 from __future__ import annotations
 
-import csv
 import math
 import re
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from . import analytics
-from .config import PORTFOLIO, PORTFOLIO_EXAMPLE
 
-COLUMNS = ("ticker", "class", "qty", "avg_price", "currency")
 CLASSES = {"acao", "etf", "crypto", "cash"}
+CLASS_NAMES = {"acao": "Ações", "etf": "ETFs", "crypto": "Cripto", "cash": "Caixa"}
 CURRENCIES = {"BRL", "USDT"}
 _TICKER = re.compile(r"[A-Z0-9.\-]{1,15}")
 
-
-def read_positions(path: Path) -> list[dict]:
-    with path.open(encoding="utf-8-sig") as fh:
-        rows = list(csv.DictReader(fh))
-    return [_position(row, i) for i, row in enumerate(rows, 1)]
+DEFAULT_POSITIONS = [
+    {"ticker": "BBAS3", "class": "acao", "qty": 300, "avg_price": 24.10, "currency": "BRL"},
+    {"ticker": "IVVB11", "class": "etf", "qty": 22, "avg_price": 455.07, "currency": "BRL"},
+    {"ticker": "BTCUSDT", "class": "crypto", "qty": 0.045, "avg_price": 52000, "currency": "USDT"},
+    {"ticker": "USDT", "class": "cash", "qty": 1200, "avg_price": 1.00, "currency": "USDT"},
+]
 
 
 def load_positions() -> list[dict]:
-    """portfolio.csv é a carteira do usuário; sem ele, usa o exemplo commitado."""
-    return read_positions(PORTFOLIO if PORTFOLIO.exists() else PORTFOLIO_EXAMPLE)
-
-
-def load_example() -> list[dict]:
-    return read_positions(PORTFOLIO_EXAMPLE)
-
-
-def source_name() -> str:
-    return PORTFOLIO.name if PORTFOLIO.exists() else PORTFOLIO_EXAMPLE.name
-
-
-def write_positions(rows: list[dict]) -> None:
-    with PORTFOLIO.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=COLUMNS, lineterminator="\n")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({**row, "qty": _csv_number(row["qty"]), "avg_price": _csv_number(row["avg_price"])})
-
-
-def _csv_number(value: float) -> str:
-    """Mantém o CSV editável à mão: 300 em vez de 300.0."""
-    return f"{float(value):.10g}"
+    """Carteira de exemplo, usada até você salvar a sua no navegador."""
+    return [dict(p) for p in DEFAULT_POSITIONS]
 
 
 def normalize(rows) -> list[dict]:
-    """Valida as linhas editadas no painel antes de gravar ou recalcular."""
+    """Valida as linhas editadas no painel antes de recalcular."""
     if not isinstance(rows, list) or not rows:
         raise ValueError("a carteira precisa de ao menos uma posição")
     out: list[dict] = []
@@ -179,11 +156,9 @@ def _portfolio_returns(positions: list[dict], series: dict[str, pd.Series]) -> p
         ret = series.get(ticker)
         if ret is not None and not ret.empty:
             frame[ticker] = ret
-        else:
-            frame[ticker] = None  # preenchido depois, alinhado ao índice comum
         weights[ticker] = p["weight"] / 100
 
-    df = pd.DataFrame({k: v for k, v in frame.items() if v is not None})
+    df = pd.DataFrame(frame)
     if df.empty:
         return pd.Series([0.0])
     df = df.dropna()
@@ -225,11 +200,10 @@ def _breakdown(positions: list[dict]) -> list[dict]:
         g["value"] += p["value_brl"]
         g["cost"] += p["cost_brl"]
     total = sum(g["value"] for g in groups.values()) or 1
-    name_by_class = {"acao": "Ações", "etf": "ETFs", "crypto": "Cripto", "cash": "Caixa"}
     return [
         {
             "class": klass,
-            "label": name_by_class.get(klass, klass),
+            "label": CLASS_NAMES.get(klass, klass),
             "value": round(g["value"], 2),
             "cost": round(g["cost"], 2),
             "weight": round(g["value"] / total * 100, 1),
@@ -243,13 +217,12 @@ def _breakdown(positions: list[dict]) -> list[dict]:
 def _allocation(positions: list[dict], key: str) -> list[dict]:
     totals: dict[str, float] = {}
     for p in positions:
-        label = p[key] if key != "class" else p["class"]
+        label = p[key]
         totals[label] = totals.get(label, 0.0) + p["value_brl"]
     total = sum(totals.values()) or 1
-    name_by_class = {"acao": "Ações", "etf": "ETFs", "crypto": "Cripto", "cash": "Caixa"}
     return [
         {
-            "label": name_by_class.get(label, label) if key == "class" else label,
+            "label": CLASS_NAMES.get(label, label) if key == "class" else label,
             "value": round(value, 2),
             "weight": round(value / total * 100, 1),
         }

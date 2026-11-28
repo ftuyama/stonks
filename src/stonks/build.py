@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import pandas as pd
@@ -16,6 +17,12 @@ def load_universe() -> list[dict]:
         return [{"ticker": r["ticker"], "class": r["class"], "name": r["name"]} for r in csv.DictReader(fh)]
 
 
+def _fetch_candles(tickers: list[str], source: str) -> dict[str, pd.DataFrame]:
+    """Busca os candles em paralelo: no modo live cada ticker é uma requisição HTTP."""
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(zip(tickers, pool.map(lambda t: sources.candles(t, source), tickers)))
+
+
 def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
     load_env()
     universe = load_universe()
@@ -27,7 +34,7 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
         if item["ticker"] not in tickers and item["class"] != "cash":
             tickers.append(item["ticker"])
 
-    frames = {t: sources.candles(t, source) for t in tickers}
+    frames = _fetch_candles(tickers, source)
     etf_tickers = {item["ticker"] for item in universe if item["class"] == "etf"}
     funds = sources.fundamentals(
         [t for t in tickers if not sources.is_crypto(t)], source, etf_tickers
@@ -167,8 +174,20 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
 
 
 def write(payload: dict) -> None:
+    """Separa séries e candles: só a aba Ativos precisa deles, e são ~75% do peso."""
     WEB.mkdir(parents=True, exist_ok=True)
-    (WEB / "data.json").write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    heavy = ("candles", "sma50", "sma200")
+    assets = {
+        t: {k: v for k, v in a.items() if k not in heavy}
+        for t, a in payload["assets"].items()
+    }
+    series = {
+        t: {k: a[k] for k in heavy if k in a}
+        for t, a in payload["assets"].items()
+    }
+    core = {**payload, "assets": assets}
+    (WEB / "data.json").write_text(json.dumps(core, separators=(",", ":"), ensure_ascii=False))
+    (WEB / "series.json").write_text(json.dumps(series, separators=(",", ":"), ensure_ascii=False))
 
 
 def _logos() -> dict[str, str]:

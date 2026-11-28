@@ -70,7 +70,7 @@ def _watch(source: str) -> None:
 
 
 class _Handler(SimpleHTTPRequestHandler):
-    """Estáticos de web/ + API local para editar a carteira em data/portfolio.csv."""
+    """Estáticos de web/ + API local que recalcula a carteira editada no navegador."""
 
     def __init__(self, *args, source: str = "mock", **kwargs):
         self.source = source
@@ -78,11 +78,7 @@ class _Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         if urlparse(self.path).path == "/api/portfolio":
-            return self._send_json(200, {
-                "rows": portfolio.load_positions(),
-                "source": portfolio.source_name(),
-                "example": portfolio.load_example(),
-            })
+            return self._send_json(200, {"rows": portfolio.load_positions()})
         super().do_GET()
 
     def do_POST(self):
@@ -91,24 +87,12 @@ class _Handler(SimpleHTTPRequestHandler):
         try:
             body = self._read_json()
             rows = portfolio.normalize(body.get("rows"))
-            mode = body.get("mode", "file")
-            if mode == "file":
-                portfolio.write_positions(rows)
-                payload = _generate(self.source)
-                print(f"portfolio.csv atualizado · {len(rows)} posições")
-            elif mode == "preview":
-                payload = _generate(self.source, rows, persist=False)
-            else:
-                raise ValueError("modo inválido")
+            payload = _generate(self.source, rows, persist=False)
         except ValueError as exc:
             return self._send_json(400, {"error": str(exc)})
         except Exception as exc:  # build pode falhar em fonte externa
             return self._send_json(500, {"error": f"falha ao gerar os dados: {str(exc)[:300]}"})
-        self._send_json(200, {
-            "rows": rows,
-            "source": portfolio.source_name(),
-            "payload": payload,
-        })
+        self._send_json(200, {"rows": rows, "payload": payload})
 
     def _read_json(self) -> dict:
         try:

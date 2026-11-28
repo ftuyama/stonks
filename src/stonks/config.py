@@ -7,8 +7,6 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data"
 WEB = ROOT / "web"
 CACHE = DATA / "cache"
-PORTFOLIO = DATA / "portfolio.csv"
-PORTFOLIO_EXAMPLE = DATA / "portfolio.example.csv"
 
 
 def load_env() -> None:

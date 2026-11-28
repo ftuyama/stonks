@@ -19,7 +19,7 @@ Outros comandos:
 ```bash
 uv run stonks build          # só gera web/data.json
 uv run stonks build --live   # usa as APIs públicas (B3, Binance, PTAX, F&G)
-uv run stonks serve --watch  # reconstrói ao editar data/*.csv
+uv run stonks serve --watch  # reconstrói ao editar data/universe.csv
 ```
 
 Sem `--live`, tudo é **simulado**: séries determinísticas geradas localmente, com aviso
@@ -29,22 +29,8 @@ leva ~90 s; depois o cache de 1 h em `data/cache/` acelera.
 
 ## Carteira
 
-`data/portfolio.csv`:
-
-```csv
-ticker,class,qty,avg_price,currency
-BBAS3,acao,300,24.10,BRL
-BTCUSDT,crypto,0.045,52000,USDT
-USDT,cash,1200,1.00,USDT
-```
-
-O arquivo é local e está no `.gitignore`. Copie o exemplo versionado para começar:
-
-```bash
-cp data/portfolio.example.csv data/portfolio.csv
-```
-
-Sem o arquivo, o painel usa `data/portfolio.example.csv`.
+A carteira é montada na aba **Dados** do painel e fica salva no `localStorage` deste
+navegador. Até você salvar a sua, o painel usa uma carteira de exemplo embutida.
 
 `class` ∈ `acao`, `etf`, `crypto`, `cash`. Preços em `USDT` são convertidos para BRL pelo
 PTAX do dia; o custo em reais de cripto usa o PTAX atual (simplificação — o ideal é a taxa
@@ -52,10 +38,10 @@ da data da compra).
 
 ## Aba Dados
 
-A aba **Dados** é só o editor da carteira: você adiciona, edita e remove posições na tabela e
-salva. As linhas ficam no `localStorage` deste navegador; o painel recalcula na hora via
-servidor local (`serve`). `data/portfolio.csv` serve de carga inicial e continua sendo usado
-pelo `build` da linha de comando — o editor não grava no arquivo.
+A aba **Dados** é onde você preenche a carteira: adiciona, edita e remove posições na tabela
+e salva. As linhas ficam no `localStorage` deste navegador; o painel recalcula na hora via
+servidor local (`serve`). O `uv run stonks build` usa a carteira de exemplo; para ver a
+carteira salva, use `serve`.
 
 A validação é feita pelo servidor: ticker, classe e moeda válidos, quantidade e preço médio
 não negativos e sem tickers repetidos.
@@ -73,7 +59,7 @@ Copie `.env.example` para `.env`:
   payout e crescimento de receita), que não exige token; a brapi entra como fallback se o
   fundamentus falhar. O plano gratuito da brapi expõe só P/L.
 - `BINANCE_API_KEY` / `BINANCE_API_SECRET` — leem os saldos spot na aba **Binance**,
-  separada da carteira do CSV. Use chave somente leitura (Enable Reading), sem trade nem
+  separada da carteira da aba Dados. Use chave somente leitura (Enable Reading), sem trade nem
   saque.
 
 Nunca use chaves com permissão de trade ou saque.
@@ -81,7 +67,7 @@ Nunca use chaves com permissão de trade ou saque.
 ## Conta Binance
 
 A aba **Binance** lê os saldos spot pela API assinada (chave somente leitura) e fica
-separada da carteira do CSV: não entra em P&L, alocação nem risco. Todos os valores são
+separada da carteira da aba Dados: não entra em P&L, alocação nem risco. Todos os valores são
 exibidos em dólar (USDT); o saldo em BRL é convertido pelo PTAX apenas para entrar no
 total em US$. Posições de Simple Earn (`LD*`) aparecem como **Earn**, e um checkbox
 oculta saldos abaixo de US$ 0,01. Cache de 5 min.
@@ -112,12 +98,12 @@ src/stonks/
   sources.py     # mock determinístico + Yahoo/Binance/BCB/F&G/brapi
   analytics.py   # indicadores, regime, score, cenários
   portfolio.py   # posições, P&L, alocação, risco
-  build.py       # monta web/data.json
+  build.py       # monta web/data.json e web/series.json
   cli.py         # build | serve
 web/
   index.html, theme.css, app.js, vendor/echarts.min.js
 data/
-  portfolio.example.csv, universe.csv, cache/
+  universe.csv, cache/
 ```
 
 Nada aqui é recomendação de investimento.
