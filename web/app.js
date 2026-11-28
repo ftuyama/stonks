@@ -129,12 +129,14 @@ function tickerCell(ticker, name, klass, d) {
 }
 
 function drawSpark(canvas, values, w = 84, h = 26) {
-  if (!values || values.length < 2) return;
   const dpr = window.devicePixelRatio || 1;
+  // Sem série (caixa, por exemplo) o canvas precisa do tamanho mesmo assim, senão
+  // fica no padrão 300×150 e estica a coluna.
   canvas.width = w * dpr;
   canvas.height = h * dpr;
   canvas.style.width = w + "px";
   canvas.style.height = h + "px";
+  if (!values || values.length < 2) return;
   const ctx = canvas.getContext("2d");
   ctx.scale(dpr, dpr);
 
