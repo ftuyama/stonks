@@ -1085,12 +1085,12 @@ function renderAssetChart(a) {
   const ohlc = c.map((r) => [r[1], r[4], r[3], r[2]]);
   const last = c.length - 1;
   const lastClose = closes[last];
-  const hs = state.data.horizons;
   const sc = a.scenarios;
-  // Os cenários são medidos em dias: a projeção no gráfico só faz sentido no diário.
-  const dailyFan = interval === "1d";
+  // Nem todo ativo tem cenário em todos os horizontes: só entram os que existem.
+  const hs = state.data.horizons.filter((h) => sc?.[h]);
+  // Os cenários são medidos em dias: os pontos futuros usam datas, não o passo do intervalo.
   const lastStamp = candleStamp(dates[last]);
-  const future = dailyFan ? hs.map((h) => localStamp(lastStamp + h * 86400000, "1d")) : [];
+  const future = hs.map((h) => localStamp(lastStamp + h * 86400000, "1d"));
   // Espaço vazio depois do último dado para poder arrastar o gráfico adiante,
   // mesmo sem candles futuros (o dataZoom normal para no fim das categorias).
   const stepMs = { "1h": 3600000, "4h": 14400000, "1d": 86400000, "1w": 604800000, "1m": 2592000000 }[interval];
@@ -1236,7 +1236,7 @@ function renderAssetChart(a) {
     );
   }
 
-  if (dailyFan) {
+  if (hs.length) {
     series.push(
       {
         name: "P10", type: "line", data: p10, stack: "fan", xAxisIndex: 0, yAxisIndex: 0,
@@ -1362,7 +1362,11 @@ function renderAssetChart(a) {
     xAxis: panels.map((_, i) => ({
       type: "category", data: x, boundaryGap: true, gridIndex: i, ...axisCommon,
       axisLabel: i === lastGrid
-        ? { ...axisCommon.axisLabel, formatter: (v) => candleLabel(v, interval) }
+        ? {
+            ...axisCommon.axisLabel,
+            // Os pontos do leque são datas sem hora: rótulo dd/mm em qualquer intervalo.
+            formatter: (v, idx) => (idx > last && v.length === 10 ? v.slice(8, 10) + "/" + v.slice(5, 7) : candleLabel(v, interval)),
+          }
         : { show: false },
       splitLine: { show: false },
     })),
