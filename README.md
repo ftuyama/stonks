@@ -35,8 +35,9 @@ aparece marcado como **simulado** e a posição correspondente fica fora do P&L.
 
 https://ftuyama.github.io/stonks/ é publicado pelo GitHub Pages via
 `.github/workflows/pages.yml`, que roda `uv run stonks build` (mock) e publica `web/`.
-Sem `.env` no CI, o site mostra sempre dados simulados; a aba Dados fica indisponível
-porque a API de recálculo só existe no `serve` local. Um push no `main` republica.
+Sem `.env` no CI, o site mostra sempre dados simulados; as abas Dados e IR ficam
+indisponíveis porque as APIs de recálculo só existem no `serve` local. Um push no `main`
+republica.
 
 ## Carteira
 
@@ -64,6 +65,43 @@ trocar de navegador ou guardar uma cópia antes de mexer na carteira.
 A aba **Carteira** guarda um ponto por dia do patrimônio no `localStorage` e desenha a
 evolução no gráfico depois do segundo dia de uso; o histórico é local, não vai para o
 `data.json`.
+
+## Aba IR
+
+A aba **IR** estima o imposto sobre vendas de ações, units, ETFs (inclusive de renda fixa),
+BDRs e FIIs a partir do extrato de negociações da B3. Ela só funciona no `serve` local: o
+arquivo é enviado ao servidor Python, processado em memória e não sai da sua máquina. No site
+público, o upload fica indisponível.
+
+Exporte em **Investidor → Extratos e Informativos → Negociação → Exportar** e arraste o
+`.xlsx` ou `.csv` para a aba. O cálculo usa o preço médio ponderado das compras, casa o day
+trade por FIFO (mesmo ativo, mesmo dia e corretora) e aplica as regras para pessoa física:
+
+- ações à vista: isenção quando as vendas do mês ficam em até R$ 20.000; acima disso, 15%
+  sobre o lucro do mês;
+- units: 15%, sem isenção; não entram no limite das ações;
+- ETFs e BDRs: 15%, sem isenção;
+- ETFs de renda fixa: IR retido na fonte (25%, 20% ou 15% conforme o PMRC do fundo), fora do
+  DARF 6015;
+- FIIs: 20%, sem isenção;
+- day trade: 20%, apurado separado, com IRRF de 1% sobre o resultado positivo de cada dia;
+- prejuízo compensa lucros futuros da mesma modalidade;
+- DARF código 6015, vencendo no último dia útil do mês seguinte; abaixo de R$ 10, acumula,
+  inclusive para o ano seguinte.
+
+O IRRF de 0,005% (swing) e 1% (day trade) é deduzido do imposto do mês; o saldo não usado
+até dezembro vai para a declaração anual, não para o DARF de janeiro.
+
+A B3 exporta no máximo 12 meses por arquivo. Desdobramentos, grupamentos e bonificações
+ficam na aba **Movimentação** e não entram neste cálculo; se o histórico começar depois das
+compras, o app avisa quais ativos ficaram sem posição. O tipo é inferido pelo ticker (com
+lista de ETFs e units conhecidos) e pode ser corrigido na tabela; a escolha fica salva neste
+navegador. Em **Ajustes opcionais** você informa prejuízo acumulado anterior por modalidade.
+O link **Gerar no Sicalc** abre a emissão oficial.
+
+O export da B3 não traz corretagem, emolumentos nem IRRF retido, então o resultado é uma
+estimativa: o cálculo projeta o IRRF pelas alíquotas publicadas, mas não os custos.
+Não substitui a apuração de um contador.
 
 ## Universo do scanner
 
@@ -119,6 +157,7 @@ src/stonks/
   sources.py     # mock determinístico + Yahoo/Binance/BCB/F&G/brapi
   analytics.py   # indicadores, regime, score, cenários
   portfolio.py   # posições, P&L, alocação, risco
+  ir.py          # importação da B3 e cálculo de IR/DARF
   schema.py      # contrato e sanitização do payload
   build.py       # monta web/data.json e web/series/
   cli.py         # build | serve

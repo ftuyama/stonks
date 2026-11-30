@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -13,7 +14,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import build as builder
-from . import portfolio
+from . import ir, narrative, portfolio
 from .config import DATA, WEB, load_env
 
 _BUILD_LOCK = threading.Lock()
@@ -199,9 +200,10 @@ def _generate(
     persist: bool = True,
     progress=None,
     profile: str = portfolio.DEFAULT_PROFILE,
+    use_llm: bool = False,
 ) -> dict:
     with _BUILD_LOCK:
-        payload = builder.build(source, positions, progress, profile=profile)
+        payload = builder.build(source, positions, progress, profile=profile, use_llm=use_llm)
         if persist:
             if progress:
                 progress("gravando", 0, 0)
@@ -216,7 +218,7 @@ def _summary(source: str, payload: dict) -> None:
     print(f"-> {WEB / 'data.json'}")
 
 
-def _generate_tracked(source: str, loader: _Loader, mirror=None) -> dict:
+def _generate_tracked(source: str, loader: _Loader, mirror=None, use_llm: bool = False) -> dict:
     def report(phase: str, done: int = 0, total: int = 0) -> None:
         loader.update(phase, done, total)
         if mirror:
@@ -224,7 +226,7 @@ def _generate_tracked(source: str, loader: _Loader, mirror=None) -> dict:
 
     loader.start()
     try:
-        payload = _generate(source, progress=report)
+        payload = _generate(source, progress=report, use_llm=use_llm)
     except BaseException:
         loader.stop(ok=False)
         raise
@@ -240,7 +242,7 @@ def _build(source: str) -> dict:
 
 def cmd_build(args) -> None:
     source = _source(args)
-    _summary(source, _generate_tracked(source, _Loader()))
+    _summary(source, _generate_tracked(source, _Loader(), use_llm=getattr(args, "llm", False)))
 
 
 def cmd_serve(args) -> None:
@@ -298,24 +300,72 @@ class _Handler(SimpleHTTPRequestHandler):
                 return self._send_html(200, _LOADING_PAGE)
             return self._send_json(503, {"error": "os dados ainda estão sendo gerados"})
         if parsed.path == "/api/portfolio":
-            return self._send_json(200, {"rows": portfolio.load_positions(), "profile": portfolio.DEFAULT_PROFILE})
+            return self._send_json(200, {
+                "rows": portfolio.load_positions(),
+                "profile": portfolio.DEFAULT_PROFILE,
+                "llm": False,
+                "llm_available": narrative.available(),
+                "llm_model": narrative.model(),
+            })
         if parsed.path == "/api/intraday":
             return self._intraday(parsed)
         super().do_GET()
 
     def do_POST(self):
-        if urlparse(self.path).path != "/api/portfolio":
+        path = urlparse(self.path).path
+        if path == "/api/ir":
+            return self._post_ir()
+        if path != "/api/portfolio":
             return self._send_json(404, {"error": "rota não encontrada"})
         try:
             body = self._read_json()
             rows = portfolio.normalize(body.get("rows"))
             profile = portfolio.normalize_profile(body.get("profile"))
-            payload = _generate(self.source, rows, persist=False, profile=profile)
+            use_llm = body.get("llm", False)
+            if not isinstance(use_llm, bool):
+                raise ValueError("llm deve ser booleano")
+            payload = _generate(self.source, rows, persist=False, profile=profile, use_llm=use_llm)
         except ValueError as exc:
             return self._send_json(400, {"error": str(exc)})
         except Exception as exc:  # build pode falhar em fonte externa
             return self._send_json(500, {"error": f"falha ao gerar os dados: {str(exc)[:300]}"})
-        self._send_json(200, {"rows": rows, "profile": profile, "payload": payload})
+        self._send_json(200, {
+            "rows": rows,
+            "profile": profile,
+            "llm": use_llm,
+            "llm_available": narrative.available(),
+            "llm_model": narrative.model(),
+            "payload": payload,
+        })
+
+    def _post_ir(self) -> None:
+        try:
+            body = self._read_json(limit=12_000_000)
+            encoded = body.get("data")
+            if not isinstance(encoded, str) or not encoded:
+                raise ValueError("arquivo não enviado")
+            try:
+                content = base64.b64decode(encoded, validate=True)
+            except Exception:
+                raise ValueError("conteúdo do arquivo inválido") from None
+            if len(content) > 8_000_000:
+                raise ValueError("arquivo grande demais (limite de 8 MB)")
+            types = body.get("types") or {}
+            losses = body.get("losses") or {}
+            if not isinstance(types, dict) or not isinstance(losses, dict):
+                raise ValueError("ajustes inválidos")
+            filename = body.get("filename")
+            report = ir.analyze(
+                content,
+                filename if isinstance(filename, str) else "",
+                types,
+                losses,
+            )
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            return self._send_json(500, {"error": f"falha ao ler o arquivo: {str(exc)[:300]}"})
+        self._send_json(200, report)
 
     def _intraday(self, parsed) -> None:
         ticker = (parse_qs(parsed.query).get("ticker") or [""])[0].upper()
@@ -329,12 +379,12 @@ class _Handler(SimpleHTTPRequestHandler):
             )
         self._send_json(200, {"ticker": ticker, "candles": candles})
 
-    def _read_json(self) -> dict:
+    def _read_json(self, limit: int = 1_000_000) -> dict:
         try:
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
             length = 0
-        if length <= 0 or length > 1_000_000:
+        if length <= 0 or length > limit:
             raise ValueError("corpo da requisição inválido")
         try:
             body = json.loads(self.rfile.read(length))
@@ -374,6 +424,7 @@ def main() -> None:
 
     p_build = sub.add_parser("build", help="gera web/data.json")
     p_build.add_argument("--live", action="store_true", help="usa APIs públicas em vez de dados simulados")
+    p_build.add_argument("--llm", action="store_true", help="usa o LLM para narrar o resumo (modo live)")
     p_build.set_defaults(func=cmd_build)
 
     p_serve = sub.add_parser("serve", help="gera e serve o painel")

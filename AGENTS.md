@@ -1,8 +1,9 @@
 # AGENTS.md
 
 Painel local de carteira B3 + cripto. Python gera `web/data.json`; front estático
-(HTML/CSS/JS + ECharts vendorizado) só consome esse JSON. Sem build de front-end e sem
-requisições externas no navegador.
+(HTML/CSS/JS + ECharts vendorizado) só consome esse JSON. A aba IR envia o extrato da B3
+ao `serve` local e recebe o cálculo pronto. Sem build de front-end e sem requisições
+externas no navegador.
 
 ## Comandos
 
@@ -36,7 +37,9 @@ pull requests; não amplie a matriz nem adicione etapas sem pedido explícito.
 - `src/stonks/analytics.py` — indicadores, regime, score, cenários
 - `src/stonks/portfolio.py` — posições, P&L, alocação, risco
 - `src/stonks/build.py` — monta o payload de `web/data.json`
-- `src/stonks/cli.py` — `build` | `serve`; API local `GET/POST /api/portfolio` da aba Dados
+- `src/stonks/cli.py` — `build` | `serve`; APIs locais `GET/POST /api/portfolio` (aba Dados)
+  e `POST /api/ir` (aba IR)
+- `src/stonks/ir.py` — leitura de `.xlsx`/`.csv` da B3, preço médio, isenção e DARF
 - `src/stonks/schema.py` — contrato do payload e sanitização (NaN → `null`)
 - `src/stonks/config.py` — paths e leitura manual do `.env`
 - `src/stonks/cache.py` — cache dos JSONs em `data/cache/` (TTL 1 h)
@@ -56,6 +59,8 @@ pull requests; não amplie a matriz nem adicione etapas sem pedido explícito.
 - Cripto usa PTAX para converter para BRL; `class` ∈ `acao`, `etf`, `crypto`, `cash`.
 - A aba Dados é o editor principal da carteira, com as linhas salvas no `localStorage` do
   navegador e recálculo pelo `serve`.
+- A aba IR processa o arquivo da B3 somente no `serve`, em memória; o cálculo fica em
+  `ir.py` e não entra no `web/data.json`.
 - Capturas de tela (screenshots) de testes locais vão em `.tmp/screenshots/` (gitignored);
   nunca na raiz do repo nem em `web/`.
 - Não adicione dependências de front-end, bundler ou CDN: o ECharts já está vendorizado.

@@ -25,11 +25,12 @@ const SCAN_RETURNS = [
   ["ret_7d", "7D"],
   ["ret_30d", "30D"],
 ];
-const VIEWS = ["home", "carteira", "binance", "ativos", "scanner", "ia", "dados"];
+const VIEWS = ["home", "carteira", "binance", "ativos", "scanner", "ir", "ia", "dados"];
 const POS_CLASSES = ["acao", "etf", "crypto", "cash"];
 const POS_CURRENCIES = ["BRL", "USDT"];
 const POS_STORAGE = "stonks.portfolio.v1";
 const PROFILE_STORAGE = "stonks.profile.v1";
+const LLM_STORAGE = "stonks.llm.v1";
 const PROFILES = [["conservador", "Conservador"], ["moderado", "Moderado"], ["agressivo", "Agressivo"]];
 const ACTION_META = {
   comprar: { label: "Comprar", cls: "pos" },
@@ -40,6 +41,17 @@ const ACTION_META = {
 };
 const CHART_STORAGE = "stonks.chart.v1";
 const HISTORY_STORAGE = "stonks.history.v1";
+const IR_TYPES_STORAGE = "stonks.ir.tipos.v1";
+const IR_LOSSES_STORAGE = "stonks.ir.prejuizos.v1";
+const IR_MAX_BYTES = 8_000_000;
+const IR_TYPES = [
+  ["acao", "Ação"],
+  ["unit", "Unit"],
+  ["etf", "ETF"],
+  ["etf_rf", "ETF de renda fixa"],
+  ["bdr", "BDR"],
+  ["fii", "FII"],
+];
 
 const state = {
   data: null,
@@ -50,7 +62,7 @@ const state = {
   sort: { key: "score", dir: -1 },
   filter: { q: "", klass: "all", above200: false, trend: "all", minScore: 0 },
   combo: { open: false, active: 0, query: "" },
-  ia: { ticker: null },
+  ia: { ticker: null, open: false, active: 0, query: "" },
   interval: "1d",
   horizon: 30,
   chartHeight: null,
@@ -64,12 +76,27 @@ const state = {
   dados: {
     rows: [],
     profile: "moderado",
+    llm: false,
+    llm_available: false,
+    llm_model: "",
     available: true,
     busy: false,
     dirty: false,
     local: false,
     message: "",
     error: "",
+  },
+  ir: {
+    report: null,
+    busy: false,
+    error: "",
+    available: true,
+    filename: "",
+    payload: "",
+    types: {},
+    losses: { common: 0, day: 0, fii: 0 },
+    openAsset: null,
+    openMonth: null,
   },
 };
 
@@ -78,6 +105,7 @@ let chartAvgPrice = null;
 let breakdownChart = null;
 let historyChart = null;
 let binanceChart = null;
+let iaChart = null;
 let scanCount = 0;
 let echartsLoading = null;
 const renderedViews = new Set();
@@ -1395,6 +1423,7 @@ function renderAssetChart(a) {
   }
   const el = $("#asset-chart");
   chartInstance?.dispose();
+  el.replaceChildren();
   chartInstance = echarts.init(el);
   clearChartError();
   renderIndicatorToggles();
@@ -2406,6 +2435,23 @@ function saveLocalProfile(profile) {
   }
 }
 
+function localLlm() {
+  try {
+    const value = localStorage.getItem(LLM_STORAGE);
+    return value === "1" ? true : value === "0" ? false : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalLlm(on) {
+  try {
+    localStorage.setItem(LLM_STORAGE, on ? "1" : "0");
+  } catch {
+    /* sem localStorage a escolha vale só para esta sessão */
+  }
+}
+
 async function fetchPortfolio() {
   const resp = await fetch("/api/portfolio", { cache: "no-store" });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -2517,6 +2563,20 @@ function renderData() {
       ${PROFILES.map(([key, label]) => `<button class="seg-btn ${s.profile === key ? "active" : ""}"
         data-profile="${key}" aria-pressed="${s.profile === key}" ${s.available ? "" : "disabled"}>${label}</button>`).join("")}
     </div>`;
+  const canToggle = s.available && s.llm_available && !s.busy;
+  $("#data-llm-panel").innerHTML = `
+    <div class="panel-title">
+      <h2>IA generativa</h2>
+      <span class="hint">${s.llm_available
+        ? `reescreve o resumo do diagnóstico com ${esc(s.llm_model)} · Salvar aplica`
+        : "configure LLM_API_KEY no .env para habilitar"}</span>
+    </div>
+    <div class="seg" role="group" aria-label="IA generativa">
+      <button class="seg-btn ${s.llm ? "" : "active"}" data-llm-value="0"
+        aria-pressed="${!s.llm}" ${canToggle ? "" : "disabled"}>Desligada</button>
+      <button class="seg-btn ${s.llm ? "active" : ""}" data-llm-value="1"
+        aria-pressed="${s.llm}" ${canToggle ? "" : "disabled"}>Ligada</button>
+    </div>`;
   updateDataStatus();
 }
 
@@ -2532,9 +2592,10 @@ function sameRows(a, b) {
   });
 }
 
-async function initData() {
+/* Sincroniza a carteira salva no navegador antes da primeira pintura e devolve
+   o payload recalculado, para o painel nunca exibir o total de exemplo. */
+async function syncLocalPortfolio() {
   const s = state.dados;
-  const refresh = () => { if (state.view === "dados") renderData(); };
   let out;
   try {
     out = await fetchPortfolio();
@@ -2542,34 +2603,35 @@ async function initData() {
     s.available = false;
     s.error = "Editor indisponível: " + err.message;
     s.rows = [];
-    refresh();
-    return;
+    return null;
   }
   s.available = true;
   s.rows = out.rows;
   s.profile = localProfile() || out.profile || "moderado";
+  s.llm_available = out.llm_available === true;
+  s.llm_model = out.llm_model || "";
+  const actualLlm = state.data?.ai?.mode === "llm";
+  s.llm = s.llm_available ? (localLlm() ?? actualLlm) : false;
+  const sameConfig = s.profile === out.profile && s.llm === actualLlm;
   const stored = localRows();
-  if (!stored && s.profile === out.profile) {
-    refresh();
-    return;
-  }
+  if (!stored && sameConfig) return null;
   // Iguais às do servidor: o data.json já reflete essas posições, não há o que recalcular.
-  if (stored && sameRows(stored, out.rows) && s.profile === out.profile) {
+  if (stored && sameRows(stored, out.rows) && sameConfig) {
     s.local = true;
-    refresh();
-    return;
+    return null;
   }
   try {
-    const res = await postPortfolio({ rows: stored || out.rows, profile: s.profile });
+    const res = await postPortfolio({ rows: stored || out.rows, profile: s.profile, llm: s.llm });
     s.rows = res.rows;
     s.profile = res.profile || s.profile;
+    s.llm = s.llm_available && res.llm === true;
     saveLocalProfile(s.profile);
+    saveLocalLlm(s.llm);
     s.local = Boolean(stored);
-    if (s.dirty) refresh();
-    else applyPayload(res.payload);
+    return res.payload;
   } catch {
     s.message = "carteira salva no navegador inválida — usando a carteira de exemplo";
-    refresh();
+    return null;
   }
 }
 
@@ -2581,13 +2643,15 @@ async function saveData() {
   s.message = "";
   renderData();
   try {
-    const res = await postPortfolio({ rows: s.rows, profile: s.profile });
+    const res = await postPortfolio({ rows: s.rows, profile: s.profile, llm: s.llm });
     s.rows = res.rows;
     s.profile = res.profile || s.profile;
+    s.llm = s.llm_available && res.llm === true;
     s.dirty = false;
     s.local = true;
     saveLocalRows(res.rows);
     saveLocalProfile(s.profile);
+    saveLocalLlm(s.llm);
     s.message = "aplicado e salvo neste navegador";
     applyPayload(res.payload);
   } catch (err) {
@@ -2677,6 +2741,88 @@ function iaReasons(reasons, limit = 99) {
     .map((r) => `<li class="${r.tone || ""}">${esc(r.text)}</li>`).join("");
 }
 
+function renderIAChart(d) {
+  const el = $("#ia-projection-chart");
+  if (!el) return;
+  const proj = d.ai?.projection || {};
+  const p90card = proj["90"];
+  const p180card = proj["180"];
+  const today = d.portfolio?.totals?.value_brl;
+  if (!p90card || !p180card || today == null) {
+    el.innerHTML = `<p class="hint">Sem histórico suficiente para projetar a carteira.</p>`;
+    return;
+  }
+
+  const draw = () => {
+    if (!el.isConnected) return;
+    iaChart?.dispose();
+    iaChart = echarts.init(el);
+    const labels = ["Hoje", "3 meses", "6 meses"];
+    const p10 = [today, p90card.p10_price, p180card.p10_price];
+    const p90 = [today, p90card.p90_price, p180card.p90_price];
+    const p50 = [today, p90card.p50_price, p180card.p50_price];
+    const band = p90.map((v, i) => v - p10[i]);
+
+    iaChart.setOption({
+      animation: false,
+      backgroundColor: "transparent",
+      grid: { left: 8, right: 34, top: 16, bottom: 8, containLabel: true },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "rgba(20,25,34,.97)",
+        borderColor: "rgba(255,255,255,.13)",
+        padding: [8, 11],
+        textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "inherit" },
+        formatter: (points) => {
+          const i = points[0].dataIndex;
+          return `<b>${labels[i]}</b><br/>
+            P10 ${brl(p10[i])}<br/>mediana <b>${brl(p50[i])}</b><br/>P90 ${brl(p90[i])}`;
+        },
+      },
+      xAxis: {
+        type: "category",
+        boundaryGap: false,
+        data: labels,
+        axisLine: { lineStyle: { color: "rgba(255,255,255,.12)" } },
+        axisTick: { show: false },
+        axisLabel: { color: "#93a0b4", fontSize: 10.5 },
+      },
+      yAxis: {
+        type: "value",
+        scale: true,
+        splitLine: { lineStyle: { color: "rgba(255,255,255,.06)" } },
+        axisLabel: {
+          color: "#93a0b4",
+          fontSize: 10.5,
+          formatter: (v) => (v >= 1000 ? "R$ " + nf(v / 1000, 0) + "k" : "R$ " + nf(v, 0)),
+        },
+      },
+      series: [
+        {
+          name: "P10", type: "line", data: p10, stack: "fan",
+          symbol: "none", lineStyle: { opacity: 0 }, silent: true,
+        },
+        {
+          name: "P10–P90", type: "line", data: band, stack: "fan",
+          symbol: "none", lineStyle: { opacity: 0 },
+          areaStyle: { color: "rgba(125,211,252,.12)" }, silent: true,
+        },
+        {
+          name: "P50", type: "line", data: p50,
+          symbol: "circle", symbolSize: 5, smooth: false,
+          lineStyle: { width: 2, color: "#7dd3fc" },
+          itemStyle: { color: "#7dd3fc" }, silent: true,
+        },
+      ],
+    });
+  };
+
+  if (window.echarts) draw();
+  else loadEcharts().then(draw).catch(() => {
+    el.innerHTML = `<p class="hint">Não foi possível carregar o gráfico.</p>`;
+  });
+}
+
 function iaProjectionCard(label, card) {
   if (!card) return "";
   if (!card) return "";
@@ -2690,13 +2836,96 @@ function iaProjectionCard(label, card) {
   </div>`;
 }
 
+/* Seletor de ativo da leitura completa: mesma busca do seletor de Ativos,
+   mas com estado próprio para não interferir na aba Ativos. */
+
+function iaComboOptionHtml(t, d, active) {
+  const a = d.assets[t];
+  return `<li role="option" id="ia-opt-${t}" aria-selected="${t === state.ia.ticker}"
+      class="combo-option${active ? " active" : ""}" data-ia-option="${t}">
+    ${logo(t, d)}
+    <span class="combo-option-text"><b>${t}</b><small>${esc(a.name)}</small></span>
+    <span class="combo-option-meta">
+      <span>${money(a.metrics.price, a.currency)}</span>
+      <small class="${signCls(a.metrics.day_change)}">${arrow(a.metrics.day_change)} ${pct(a.metrics.day_change, 1)}</small>
+    </span>
+  </li>`;
+}
+
+function iaComboListHtml(d) {
+  const groups = assetSearchGroups(d, state.ia.query);
+  if (!groups.length) return `<li class="combo-empty">Nenhum ativo encontrado.</li>`;
+  let i = 0;
+  return groups.map((g) => `
+    <li class="combo-group" role="presentation">${g.label}</li>
+    ${g.items.map((t) => iaComboOptionHtml(t, d, i++ === state.ia.active)).join("")}
+  `).join("");
+}
+
+function iaComboOptions() {
+  return [...document.querySelectorAll("#ia-asset-list [data-ia-option]")];
+}
+
+function openIaCombo(value) {
+  const input = $("#ia-asset-search");
+  const list = $("#ia-asset-list");
+  if (!input || !list) return;
+  const text = value ?? state.ia.ticker;
+  state.ia.open = true;
+  state.ia.query = text === state.ia.ticker ? "" : text;
+  state.ia.active = 0;
+  input.value = text;
+  input.setAttribute("aria-expanded", "true");
+  list.hidden = false;
+  list.innerHTML = iaComboListHtml(state.data);
+  if (value === undefined) input.select();
+}
+
+function closeIaCombo() {
+  state.ia.open = false;
+  const input = $("#ia-asset-search");
+  const list = $("#ia-asset-list");
+  input?.setAttribute("aria-expanded", "false");
+  input?.removeAttribute("aria-activedescendant");
+  if (list) list.hidden = true;
+  if (input) input.value = state.ia.ticker;
+}
+
+function filterIaCombo(value) {
+  const list = $("#ia-asset-list");
+  if (!list) return;
+  state.ia.query = value === state.ia.ticker ? "" : value;
+  state.ia.active = 0;
+  list.innerHTML = iaComboListHtml(state.data);
+}
+
+function moveIaCombo(delta) {
+  const opts = iaComboOptions();
+  if (!opts.length) return;
+  state.ia.active = (state.ia.active + delta + opts.length) % opts.length;
+  opts.forEach((el, i) => el.classList.toggle("active", i === state.ia.active));
+  const active = opts[state.ia.active];
+  active.scrollIntoView({ block: "nearest" });
+  $("#ia-asset-search")?.setAttribute("aria-activedescendant", active.id);
+}
+
+function chooseIaCombo(ticker) {
+  if (!ticker) return;
+  state.ia.ticker = ticker;
+  closeIaCombo();
+  renderIA(state.data);
+}
+
 function renderIA(d) {
   const ai = d.ai;
   const disc = $("#ia-disclaimer");
+  state.ia.open = false;
   if (!ai) {
     disc.innerHTML = "";
     $("#ia-verdict").innerHTML = `<div class="panel empty">Sem leituras neste data.json. Rode <code>uv run stonks build</code>.</div>`;
     ["#ia-projection", "#ia-actions", "#ia-opportunities", "#ia-deep"].forEach((id) => { $(id).innerHTML = ""; });
+    iaChart?.dispose();
+    iaChart = null;
     return;
   }
   disc.innerHTML = `<span class="tag">${ai.mode === "llm" ? "IA generativa" : "regras"}</span> ${esc(ai.disclaimer)}`;
@@ -2721,9 +2950,17 @@ function renderIA(d) {
       </div>` : ""}
     </div>`;
 
-  $("#ia-projection").innerHTML =
+  $("#ia-projection").innerHTML = `
+    <div class="panel ia-projection-chart-panel">
+      <div class="panel-title">
+        <h2>Patrimônio futuro</h2>
+        <span class="hint">faixa histórica P10–P90 ${tip("Repete os retornos diários históricos da carteira com os pesos atuais. A área vai do 10º ao 90º percentil; a linha é a mediana.")}</span>
+      </div>
+      <div id="ia-projection-chart" class="ia-projection-chart" role="img" aria-label="Projeção do patrimônio em 3 e 6 meses"></div>
+    </div>` +
     iaProjectionCard("Próximos 3 meses", (ai.projection || {})["90"]) +
     iaProjectionCard("Próximos 6 meses", (ai.projection || {})["180"]);
+  renderIAChart(d);
 
   const held = (d.portfolio?.positions || []).filter((p) => p.class !== "cash" && d.assets[p.ticker]?.signal);
   $("#ia-actions").innerHTML = `
@@ -2774,9 +3011,18 @@ function renderIA(d) {
   $("#ia-deep").innerHTML = `
     <div class="panel-title">
       <h2>Leitura completa</h2>
-      <select id="ia-asset" class="ia-select" aria-label="Ativo da leitura completa">
-        ${tickers.map((t) => `<option value="${t}" ${t === ticker ? "selected" : ""}>${t} — ${esc(d.assets[t].name)}</option>`).join("")}
-      </select>
+      <div class="picker ia-picker" id="ia-asset-picker">
+        <div class="combo">
+          <input class="combo-input" id="ia-asset-search" type="text" role="combobox"
+            aria-autocomplete="list" aria-expanded="false" aria-controls="ia-asset-list"
+            aria-label="Ativo da leitura completa" autocomplete="off" spellcheck="false"
+            placeholder="Buscar ativo" value="${ticker}">
+          <svg class="combo-caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="m4 6 4 4 4-4"/>
+          </svg>
+          <ul class="combo-list" id="ia-asset-list" role="listbox" aria-label="Ativos" hidden></ul>
+        </div>
+      </div>
     </div>
     ${sig ? `
     <div class="ia-deep-top">
@@ -2810,6 +3056,548 @@ function renderIA(d) {
     <div class="ia-deep-foot"><a href="${assetHref(ticker)}">Abrir gráfico em Ativos →</a></div>` : ""}`;
 }
 
+/* ---------- IR ---------- */
+
+function loadIrPrefs() {
+  try {
+    const types = JSON.parse(localStorage.getItem(IR_TYPES_STORAGE) || "{}");
+    if (types && typeof types === "object" && !Array.isArray(types)) state.ir.types = types;
+  } catch {
+    /* sem localStorage as escolhas valem só para esta sessão */
+  }
+  try {
+    const losses = JSON.parse(localStorage.getItem(IR_LOSSES_STORAGE) || "{}");
+    if (losses && typeof losses === "object") {
+      for (const key of ["common", "day", "fii"]) {
+        state.ir.losses[key] = Number(losses[key]) || 0;
+      }
+    }
+  } catch {
+    /* idem */
+  }
+}
+
+function saveIrPrefs() {
+  try {
+    localStorage.setItem(IR_TYPES_STORAGE, JSON.stringify(state.ir.types));
+    localStorage.setItem(IR_LOSSES_STORAGE, JSON.stringify(state.ir.losses));
+  } catch {
+    /* idem */
+  }
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = String(reader.result || "");
+      resolve(raw.slice(raw.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(new Error("não foi possível ler o arquivo"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function irDate(iso) {
+  if (!iso) return "—";
+  const [year, month, day] = iso.split("-");
+  return `${day}/${month}/${year}`;
+}
+
+function irQty(value) {
+  const n = Number(value) || 0;
+  return Number.isInteger(n) ? nf(n, 0) : nf(n, 4);
+}
+
+function irTotalProfit(month) {
+  return month.stock_profit + month.unit_profit + month.etf_profit
+    + (month.etf_rf_profit || 0) + month.fii_profit + month.day_profit;
+}
+
+function irRates(month) {
+  const rates = [];
+  if (month.common_base > 0) rates.push("15% comum");
+  if (month.fii_base > 0) rates.push("20% FII");
+  if (month.day_base > 0) rates.push("20% day trade");
+  return rates.join(" · ") || "—";
+}
+
+function irStatusTag(month) {
+  const map = {
+    due: ["warn", "DARF a pagar"],
+    accumulated: ["warn", "Acumulado"],
+    exempt: ["pos", "Isento"],
+    loss: ["warn", "Prejuízo"],
+    none: ["dim", "Sem imposto"],
+  };
+  const [klass, label] = map[month.status] || map.none;
+  return `<span class="tag ${klass}">${label}</span>`;
+}
+
+async function postIr() {
+  const s = state.ir;
+  const resp = await fetch("/api/ir", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      filename: s.filename,
+      data: s.payload,
+      types: s.types,
+      losses: s.losses,
+    }),
+  });
+  const out = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    if (resp.status === 404 || resp.status === 405) s.available = false;
+    throw new Error(out.error || `HTTP ${resp.status}`);
+  }
+  s.available = true;
+  return out;
+}
+
+async function uploadIr(file) {
+  if (!file) return;
+  const s = state.ir;
+  if (file.size > IR_MAX_BYTES) {
+    s.report = null;
+    s.error = `Arquivo de ${nf(file.size / 1_000_000, 1)} MB. O limite é 8 MB.`;
+    s.busy = false;
+    return renderIR();
+  }
+  s.filename = file.name;
+  s.error = "";
+  s.report = null;
+  s.openAsset = null;
+  s.openMonth = null;
+  s.busy = true;
+  renderIR();
+  try {
+    s.payload = await fileToBase64(file);
+    s.report = await postIr();
+  } catch (err) {
+    s.error = err.message || "falha ao importar o arquivo";
+    if (!s.available) {
+      s.error = "Importação disponível no painel local. Rode uv run stonks serve.";
+    }
+  } finally {
+    s.busy = false;
+    renderIR();
+  }
+}
+
+async function rerunIr() {
+  const s = state.ir;
+  if (!s.payload || s.busy) return;
+  s.busy = true;
+  s.error = "";
+  renderIR();
+  try {
+    s.report = await postIr();
+  } catch (err) {
+    s.error = err.message || "falha ao recalcular";
+  } finally {
+    s.busy = false;
+    renderIR();
+  }
+}
+
+function resetIr() {
+  const s = state.ir;
+  s.report = null;
+  s.filename = "";
+  s.payload = "";
+  s.error = "";
+  s.openAsset = null;
+  s.openMonth = null;
+  renderIR();
+}
+
+const IR_RULES = [
+  ["Ações à vista", "20 mil", "Vendas de até R$ 20.000 no mês ficam isentas. Acima disso, 15% sobre o lucro do mês inteiro."],
+  ["Units", "15%", "Certificados de depósito de ações: sem isenção de R$ 20 mil e 15% sobre o ganho."],
+  ["ETFs e BDRs", "15%", "Sobre o ganho, sem a isenção dos R$ 20 mil."],
+  ["ETF de renda fixa", "fonte", "IR retido na fonte (25%, 20% ou 15% conforme o PMRC do fundo). Não entra no DARF 6015."],
+  ["FIIs", "20%", "Ganho na venda de cotas de fundos imobiliários. Sem isenção."],
+  ["Day trade", "20%", "Compra e venda do mesmo ativo no mesmo dia e corretora. Sem isenção; IRRF de 1% sobre o resultado positivo de cada dia."],
+  ["Prejuízo", "compensa", "Perdas compensam lucros futuros da mesma modalidade, sem prazo. Perda em mês isento não compensa."],
+  ["DARF 6015", "mensal", "Um DARF por mês, vencendo no último dia útil do mês seguinte. Abaixo de R$ 10, acumula, inclusive para o ano seguinte."],
+];
+
+function irRulesHtml() {
+  return `<div class="panel ir-rules">
+    <div class="panel-title">
+      <h2>Como o imposto funciona</h2>
+      <span class="hint">regras para pessoa física na B3</span>
+    </div>
+    <div class="ir-rule-grid">
+      ${IR_RULES.map(([title, mark, text]) => `
+        <article class="ir-rule">
+          <div class="ir-rule-top"><span>${title}</span><b>${mark}</b></div>
+          <p>${text}</p>
+        </article>`).join("")}
+    </div>
+  </div>`;
+}
+
+function irUploadHtml() {
+  const s = state.ir;
+  return `<div class="panel ir-upload-panel${s.report ? " is-loaded" : ""}">
+    <div class="panel-title">
+      <h2>Importar negociações</h2>
+      <span class="hint">.xlsx ou .csv exportado pela B3</span>
+    </div>
+    <div class="ir-drop" id="ir-drop" role="button" tabindex="0"
+      aria-label="Escolher arquivo de negociações da B3">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/>
+        <path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/>
+      </svg>
+      <div>
+        <b>Arraste o arquivo aqui</b>
+        <span>ou <u>procure no computador</u></span>
+      </div>
+      <input id="ir-file" type="file" accept=".xlsx,.csv,text/csv" hidden>
+    </div>
+    <p class="ir-privacy">
+      O arquivo é lido pelo seu servidor local (<code>uv run stonks serve</code>).
+      Nada é enviado para a internet.
+    </p>
+    <details class="ir-export">
+      <summary>Como exportar da B3</summary>
+      <p class="hint ir-export-hint">
+        No <a href="https://www.investidor.b3.com.br" target="_blank" rel="noopener">Investidor ↗</a>:
+        <b>Extratos e Informativos → Negociação → Exportar</b>.
+        A B3 exporta até 12 meses por arquivo; para operações mais antigas, confira os avisos de posição e o preço médio.
+        Desdobramentos, grupamentos e bonificações ficam na aba <b>Movimentação</b> e não entram neste cálculo.
+      </p>
+    </details>
+    <details class="ir-adjust" ${Object.values(s.losses).some(Boolean) ? "open" : ""}>
+      <summary>Ajustes opcionais</summary>
+      <div class="ir-adjust-grid">
+        <label>Prejuízo anterior — comum
+          <input type="number" min="0" step="0.01" inputmode="decimal"
+            data-ir-loss="common" value="${esc(s.losses.common)}">
+        </label>
+        <label>Prejuízo anterior — day trade
+          <input type="number" min="0" step="0.01" inputmode="decimal"
+            data-ir-loss="day" value="${esc(s.losses.day)}">
+        </label>
+        <label>Prejuízo anterior — FII
+          <input type="number" min="0" step="0.01" inputmode="decimal"
+            data-ir-loss="fii" value="${esc(s.losses.fii)}">
+        </label>
+      </div>
+      <p class="hint">Use se o arquivo começa depois de operações antigas. Informe só prejuízos ainda não compensados.</p>
+    </details>
+    ${s.error ? `<div class="ir-error" role="alert">${esc(s.error)}</div>` : ""}
+  </div>`;
+}
+
+function irIntroHtml() {
+  if (state.ir.busy) {
+    return `<div class="panel ir-loading" role="status" aria-live="polite">
+      <span class="ir-spinner" aria-hidden="true"></span>
+      <div><b>Lendo e apurando as operações…</b><p>Calculando preço médio, isenções e DARF.</p></div>
+    </div>`;
+  }
+  return `<div class="panel ir-intro">
+    <div class="ir-intro-grid">
+      <div><span>1</span><b>Exporte</b><p>Baixe até 12 meses de negociações no site da B3.</p></div>
+      <div><span>2</span><b>Importe</b><p>Solte o .xlsx ou .csv aqui. O cálculo é local.</p></div>
+      <div><span>3</span><b>Confira</b><p>Veja o DARF, o vencimento e detalhe cada ativo.</p></div>
+    </div>
+  </div>`;
+}
+
+function irDarfHtml(report) {
+  const s = state.ir;
+  const due = report.months.filter((m) => m.darf > 0);
+  if (!due.length) {
+    const reasons = [];
+    if (report.summary.exempt_months) {
+      reasons.push(`As vendas de ações ficaram dentro da isenção de R$ 20.000 em ${report.summary.exempt_months} ${report.summary.exempt_months === 1 ? "mês" : "meses"}.`);
+    }
+    if (report.summary.loss_carry.common > 0 || report.summary.loss_carry.fii > 0 || report.summary.loss_carry.day > 0) {
+      reasons.push("Há prejuízo acumulado para compensar nos próximos meses.");
+    }
+    if (report.summary.darf_carry > 0) {
+      reasons.push(`${brl(report.summary.darf_carry)} ficaram acumulados para o próximo mês (mínimo de R$ 10).`);
+    }
+    if (report.summary.irrf_expired > 0) {
+      reasons.push(`${brl(report.summary.irrf_expired)} de IRRF não utilizado no ano foi para a declaração anual.`);
+    }
+    if (!reasons.length) reasons.push("Não houve imposto apurado nos meses importados.");
+    return `<div class="ir-quiet">
+      <span class="ir-quiet-mark" aria-hidden="true">✓</span>
+      <div><b>Nenhum DARF a pagar neste histórico</b><p>${reasons.join(" ")}</p></div>
+    </div>`;
+  }
+  return `<div class="ir-darf-grid">
+    ${due.map((m) => `
+      <article class="ir-darf-card">
+        <div class="ir-darf-head">
+          <span>DARF · ${m.label}</span>
+          <span class="tag warn">a pagar</span>
+        </div>
+        <div class="ir-darf-main">
+          <div class="ir-darf-value">${brl(m.darf)}</div>
+          <div class="ir-darf-meta">
+            <span><em>Base</em> ${brl(m.common_base + m.fii_base + m.day_base)}</span>
+            <span><em>Alíquota</em> ${irRates(m)}</span>
+            <span><em>Vencimento</em> ${irDate(m.due)}</span>
+          </div>
+        </div>
+        <div class="ir-darf-side">
+          ${m.darf_sources.length ? `<div class="ir-darf-sources">
+            <span class="ir-darf-sources-label" title="Rateio proporcional ao imposto estimado de cada ativo no mês">Origem</span>
+            ${m.darf_sources.map((src) => `
+              <span title="Imposto estimado de ${brl(src.tax)} no mês"><b>${src.ticker}</b> ${brl(src.darf)}</span>`).join("")}
+          </div>` : ""}
+          ${m.darf_carry_in > 0 ? `<p class="hint">Inclui ${brl(m.darf_carry_in)} acumulado de meses anteriores.</p>` : ""}
+          ${m.etf_rf_profit ? `<p class="hint">ETF de renda fixa: ${brl(m.etf_rf_profit)} de ganho fora deste DARF (IR na fonte).</p>` : ""}
+          <a class="btn primary" href="${report.sicalc}" target="_blank" rel="noopener">
+            Gerar no Sicalc ↗
+          </a>
+          <p class="hint">Código 6015 · período ${m.month.slice(5)}/${m.month.slice(0, 4)}</p>
+        </div>
+      </article>`).join("")}
+  </div>`;
+}
+
+function irAssetDetails(asset) {
+  if (!asset.trades.length) return `<tr class="ir-expand"><td colspan="9" class="empty">Sem operações detalhadas.</td></tr>`;
+  return `<tr class="ir-expand"><td colspan="9">
+    <div class="ir-trades">
+      <table>
+        <thead><tr>
+          <th>Data</th><th>Tipo</th><th class="num">Qtd</th><th class="num">Preço</th>
+          <th class="num">Total</th><th class="num">PM antes</th><th class="num">Lucro</th><th>Obs.</th>
+        </tr></thead>
+        <tbody>
+          ${asset.trades.map((t) => `
+            <tr>
+              <td>${irDate(t.date)}</td>
+              <td><span class="tag ${t.side === "compra" ? "pos" : "neg"}">${t.side === "compra" ? "Compra" : "Venda"}</span></td>
+              <td class="num">${irQty(t.qty)}</td>
+              <td class="num">${brl(t.price)}</td>
+              <td class="num">${brl(t.total)}</td>
+              <td class="num">${t.pm_before ? brl(t.pm_before) : "—"}</td>
+              <td class="num ${t.profit == null ? "dim" : signCls(t.profit)}">${t.profit == null ? "—" : signedBrl(t.profit)}</td>
+              <td class="faint">${esc(t.note || "")}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+  </td></tr>`;
+}
+
+function irAssetsHtml(report) {
+  const s = state.ir;
+  const rows = report.assets.map((a) => {
+    const open = s.openAsset === a.ticker;
+    return `<tr class="clickable" data-ir-asset="${a.ticker}" aria-expanded="${open}">
+      <td><span class="ticker">${a.ticker}</span>${a.manual_type ? ` <span class="tag">manual</span>` : ""}</td>
+      <td>
+        <select class="cell ir-type" data-ir-type="${a.ticker}" aria-label="Tipo de ${a.ticker}">
+          ${IR_TYPES.map(([key, label]) => `<option value="${key}" ${a.type === key ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+      </td>
+      <td class="num">${a.buys} / ${a.sells}</td>
+      <td class="num">${irQty(a.qty)}</td>
+      <td class="num">${a.avg_price ? brl(a.avg_price) : "—"}</td>
+      <td class="num">${brl(a.bought)}</td>
+      <td class="num">${brl(a.sold)}</td>
+      <td class="num ${signCls(a.profit)}">${signedBrl(a.profit)}</td>
+      <td class="ir-status">
+        ${a.darf > 0 ? `<span class="tag warn" title="${brl(a.darf)} de DARF rateado no período">DARF</span>` : ""}
+        ${a.type === "etf_rf" ? `<span class="tag dim" title="IR retido na fonte; fora do DARF 6015">fonte</span>` : ""}
+        ${a.complete ? `<span class="tag pos">ok</span>` : `<span class="tag neg">incompleto</span>`}
+      </td>
+    </tr>${open ? irAssetDetails(a) : ""}`;
+  });
+  return `<div class="panel ir-assets">
+    <div class="panel-title">
+      <h2>Ativos negociados</h2>
+      <span class="hint">clique na linha para ver as operações · corrija o tipo se precisar</span>
+    </div>
+    ${table(
+      ["<th>Ativo</th>", "<th>Tipo</th>", '<th class="num">Compras / vendas</th>', '<th class="num">Posição</th>',
+        '<th class="num">Preço médio</th>', '<th class="num">Comprado</th>', '<th class="num">Vendido</th>',
+        '<th class="num">Lucro</th>', "<th>Situação</th>"],
+      rows,
+    )}
+  </div>`;
+}
+
+function irMonthDetails(month) {
+  const lost = month.loss_used.common + month.loss_used.fii + month.loss_used.day;
+  const irrfExpired = month.irrf_expired || 0;
+  const darfCarryIn = month.darf_carry_in || 0;
+  const etfRfProfit = month.etf_rf_profit || 0;
+  return `<tr class="ir-expand"><td colspan="7">
+    <div class="ir-memo">
+      <div><span>Base comum (ações, unit, ETF, BDR)</span><b>${brl(month.common_base)}</b></div>
+      <div><span>Base FII</span><b>${brl(month.fii_base)}</b></div>
+      <div><span>Base day trade</span><b>${brl(month.day_base)}</b></div>
+      ${etfRfProfit ? `<div><span>ETF de renda fixa (fora do DARF)</span><b>${brl(etfRfProfit)}</b></div>` : ""}
+      <div><span>Prejuízo compensado</span><b>${brl(lost)}</b></div>
+      <div><span>Imposto apurado</span><b>${brl(month.tax)}</b></div>
+      <div><span>IRRF swing</span><b>${brl(month.irrf_swing)}</b></div>
+      <div><span>IRRF day trade</span><b>${brl(month.irrf_day)}</b></div>
+      <div><span>IRRF utilizado</span><b>${brl(month.irrf_used)}</b></div>
+      <div><span>IRRF a compensar</span><b>${brl(month.irrf_carry)}</b></div>
+      ${irrfExpired ? `<div><span>IRRF não usado no ano</span><b>${brl(irrfExpired)}</b></div>` : ""}
+      ${darfCarryIn ? `<div><span>DARF anterior acumulado</span><b>${brl(darfCarryIn)}</b></div>` : ""}
+      <div><span>DARF acumulado</span><b>${brl(month.darf_pending)}</b></div>
+      <div><span>Prejuízo a compensar</span><b>${brl(month.loss_carry.common + month.loss_carry.fii + month.loss_carry.day)}</b></div>
+    </div>
+    <p class="hint ir-memo-note">
+      ${month.stock_exempt
+        ? "Mês isento: as vendas de ações ficaram em até R$ 20.000, então o lucro de ações não entra na base."
+        : "As vendas de ações passaram de R$ 20.000, então o lucro de ações entrou na base comum."}
+      ${month.unit_sales || month.unit_profit
+        ? " Units não têm isenção: o lucro de units entra na base comum a 15% desde o primeiro real."
+        : ""}
+      ${etfRfProfit
+        ? " ETF de renda fixa é tributado na fonte (25%, 20% ou 15% conforme o PMRC) e fica fora do DARF."
+        : ""}
+      IRRF e DARF abaixo do mínimo acumulam para o mês seguinte; o IRRF não usado até dezembro vai para a declaração anual.
+    </p>
+  </td></tr>`;
+}
+
+function irMonthsHtml(report) {
+  const s = state.ir;
+  const rows = report.months.map((m) => {
+    const open = s.openMonth === m.month;
+    return `<tr class="clickable" data-ir-month="${m.month}" aria-expanded="${open}">
+      <td>${m.label}</td>
+      <td class="num">${brl(m.sales)}</td>
+      <td class="num ${signCls(irTotalProfit(m))}">${signedBrl(irTotalProfit(m))}</td>
+      <td>${irStatusTag(m)}</td>
+      <td class="num">${brl(m.tax)}</td>
+      <td class="num ${m.darf > 0 ? "warn" : "dim"}">${brl(m.darf)}</td>
+      <td class="num">${irDate(m.due)}</td>
+    </tr>${open ? irMonthDetails(m) : ""}`;
+  });
+  return `<div class="panel ir-months">
+    <div class="panel-title">
+      <h2>Apuração por mês</h2>
+      <span class="hint">clique na linha para ver a memória de cálculo</span>
+    </div>
+    ${table(
+      ["<th>Mês</th>", '<th class="num">Vendas</th>', '<th class="num">Lucro</th>', "<th>Situação</th>",
+        '<th class="num">Imposto</th>', '<th class="num">DARF</th>', '<th class="num">Vencimento</th>'],
+      rows,
+    )}
+  </div>`;
+}
+
+function irReportHtml(report) {
+  const s = report.summary;
+  const opening = s.loss_opening
+    ? s.loss_opening.common + s.loss_opening.day + s.loss_opening.fii
+    : 0;
+  const etfRfProfit = s.etf_rf_profit || 0;
+  const irrfExpired = s.irrf_expired || 0;
+  const warnings = report.warnings.length
+    ? `<div class="panel ir-warnings">
+        <div class="panel-title"><h2>Avisos</h2><span class="hint">confira antes de pagar</span></div>
+        <ul>${report.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>
+      </div>`
+    : "";
+  return `<section class="ir-report" aria-live="polite">
+    <div class="ir-filebar">
+      <span class="ir-file-chip">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/>
+          <path d="M14 3v5h5"/>
+        </svg>
+        ${esc(report.file.name)}
+      </span>
+      <span class="ir-filemeta">${report.file.rows} linhas · ${irDate(report.file.first)} a ${irDate(report.file.last)}</span>
+      <span class="ir-filebar-actions">
+        <button class="btn" data-ir-rerun ${state.ir.busy ? "disabled" : ""}>Recalcular</button>
+        <button class="btn" data-ir-reset>Limpar</button>
+      </span>
+    </div>
+    <div class="ir-stats">
+      ${statTile("Operações", `${s.operations}`, "", "Compras e vendas lidas do arquivo.")}
+      ${statTile("Total comprado", brl(s.bought), "", "Soma de todas as compras, sem custos.")}
+      ${statTile("Total vendido", brl(s.sold), "", "Soma de todas as vendas, sem custos.")}
+      ${statTile("Lucro realizado", signedBrl(s.profit), signCls(s.profit), "Lucro nas vendas, incluindo day trade e ETF de renda fixa.")}
+      ${statTile("DARF estimado", brl(s.darf_total), s.darf_total > 0 ? "warn" : "pos", "Soma dos DARFs que precisam ser pagos.")}
+      ${statTile("Prejuízo a compensar", brl(s.loss_carry.common + s.loss_carry.day + s.loss_carry.fii), "dim", "Saldo de prejuízo por modalidade para os próximos meses.")}
+    </div>
+    ${opening > 0 ? `<p class="hint">Ajuste aplicado: ${brl(opening)} de prejuízo anterior.</p>` : ""}
+    ${etfRfProfit ? `<p class="hint">ETF de renda fixa: ${brl(etfRfProfit)} de ganho, tributado na fonte (25%, 20% ou 15% conforme o PMRC) e fora do DARF 6015.</p>` : ""}
+    ${irrfExpired ? `<p class="hint">${brl(irrfExpired)} de IRRF não utilizado no ano foi para a declaração anual.</p>` : ""}
+    ${irDarfHtml(report)}
+    ${irAssetsHtml(report)}
+    ${irMonthsHtml(report)}
+    ${warnings}
+    <p class="ir-disclaimer">
+      Estimativa educativa, não substitui a apuração de um contador. O export da B3 não traz
+      corretagem, emolumentos nem IRRF retido; o cálculo desconta o IRRF projetado, mas os custos
+      não. Day trade é detectado por compra e venda do mesmo ativo no mesmo dia e corretora,
+      casando as operações por FIFO. O histórico da B3 cobre até 12 meses por arquivo;
+      desdobramentos, grupamentos e bonificações ficam na aba Movimentação e não entram no cálculo.
+      Confirme os tipos dos ativos e o prejuízo anterior antes de pagar.
+    </p>
+  </section>`;
+}
+
+function renderIR() {
+  const root = $("#ir-root");
+  if (!root) return;
+  const s = state.ir;
+  const loading = s.busy && !s.report;
+  root.innerHTML = `
+    <div class="ir-head">
+      <div>
+        <span class="ir-eyebrow">Imposto de renda · B3</span>
+        <h1>Comprar e vender ações pode gerar imposto.</h1>
+        <p>Importe o histórico da B3 para estimar o DARF, ver o lucro por ativo e entender a isenção de R$ 20 mil.</p>
+      </div>
+      <span class="tag ${s.report ? "pos" : ""}">${s.report ? "calculado localmente" : "100% local"}</span>
+    </div>
+    ${irRulesHtml()}
+    ${irUploadHtml()}
+    ${loading ? irIntroHtml() : ""}
+    ${s.report ? irReportHtml(s.report) : (!s.busy ? irIntroHtml() : "")}
+  `;
+}
+
+function irAction(ev) {
+  if (ev.target.closest("#ir-drop")) {
+    $("#ir-file")?.click();
+    return true;
+  }
+  if (ev.target.closest("[data-ir-rerun]")) {
+    rerunIr();
+    return true;
+  }
+  if (ev.target.closest("[data-ir-reset]")) {
+    resetIr();
+    return true;
+  }
+  const asset = ev.target.closest("[data-ir-asset]");
+  if (asset && !ev.target.closest("select")) {
+    const ticker = asset.dataset.irAsset;
+    state.ir.openAsset = state.ir.openAsset === ticker ? null : ticker;
+    renderIR();
+    return true;
+  }
+  const month = ev.target.closest("[data-ir-month]");
+  if (month) {
+    const key = month.dataset.irMonth;
+    state.ir.openMonth = state.ir.openMonth === key ? null : key;
+    renderIR();
+    return true;
+  }
+  return false;
+}
+
 /* ---------- navegação ---------- */
 
 function assetHref(ticker) {
@@ -2840,7 +3628,9 @@ function openNewTabIfModified(ev, ticker) {
   return true;
 }
 
-function setView(view) {
+/* Só troca a aba visível. O boot usa isto antes do data.json para mostrar o
+   skeleton da tela certa em vez de abrir sempre na home. */
+function activateView(view) {
   state.view = view;
   if (view !== "ativos" && document.body.classList.contains("chart-expanded")) toggleChartExpand(false);
   document.body.dataset.currentView = view;
@@ -2852,6 +3642,10 @@ function setView(view) {
   });
   if (view === "home") document.querySelector(".tabs button").tabIndex = 0;
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
+}
+
+function setView(view) {
+  activateView(view);
   if (!renderedViews.has(view)) renderView(view);
   const wanted = view === "home" ? "" : view === "ativos" ? assetHref(state.asset) : "#" + view;
   if (location.hash !== wanted) {
@@ -2864,6 +3658,7 @@ function setView(view) {
     breakdownChart?.resize();
     historyChart?.resize();
     binanceChart?.resize();
+    iaChart?.resize();
   });
 }
 
@@ -2884,6 +3679,7 @@ function openAsset(ticker) {
 function bindEvents() {
   document.addEventListener("click", (ev) => {
     if (state.combo.open && !ev.target.closest("#asset-picker")) closeCombo();
+    if (state.ia.open && !ev.target.closest("#ia-asset-picker")) closeIaCombo();
     if (!ev.target.closest(".chart-config-wrap")) closeChartConfig();
 
     const comboOpt = ev.target.closest("[data-combo-option]");
@@ -2900,6 +3696,8 @@ function bindEvents() {
 
     const tab = ev.target.closest(".tabs [data-view], .landing-cta[data-view]");
     if (tab) return setView(tab.dataset.view);
+
+    if (irAction(ev)) return;
 
     const chip = ev.target.closest("[data-chip]");
     if (chip) {
@@ -2929,6 +3727,9 @@ function bindEvents() {
 
     if (ev.target.closest("[data-row-add]")) return addDataRow();
 
+    const iaOpt = ev.target.closest("[data-ia-option]");
+    if (iaOpt) return chooseIaCombo(iaOpt.dataset.iaOption);
+
     const iaOpen = ev.target.closest("[data-ia-open]");
     if (iaOpen) {
       state.ia.ticker = iaOpen.dataset.iaOpen;
@@ -2940,6 +3741,13 @@ function bindEvents() {
     const profile = ev.target.closest("[data-profile]");
     if (profile) {
       state.dados.profile = profile.dataset.profile;
+      state.dados.dirty = true;
+      return renderData();
+    }
+
+    const llm = ev.target.closest("[data-llm-value]");
+    if (llm) {
+      state.dados.llm = llm.dataset.llmValue === "1";
       state.dados.dirty = true;
       return renderData();
     }
@@ -3004,6 +3812,7 @@ function bindEvents() {
 
   document.addEventListener("focusin", (ev) => {
     if (ev.target.id === "asset-search" && !state.combo.open) openCombo();
+    if (ev.target.id === "ia-asset-search" && !state.ia.open) openIaCombo();
   });
 
   document.addEventListener("input", (ev) => {
@@ -3012,6 +3821,10 @@ function bindEvents() {
     if (ev.target.id === "asset-search") {
       if (!state.combo.open) openCombo();
       return filterCombo(ev.target.value);
+    }
+    if (ev.target.id === "ia-asset-search") {
+      if (!state.ia.open) return openIaCombo(ev.target.value);
+      return filterIaCombo(ev.target.value);
     }
     if (ev.target.id === "scan-q") {
       state.filter.q = ev.target.value;
@@ -3024,9 +3837,25 @@ function bindEvents() {
   });
 
   document.addEventListener("change", (ev) => {
-    if (ev.target.id === "ia-asset") {
-      state.ia.ticker = ev.target.value;
-      return renderIA(state.data);
+    if (ev.target.id === "ir-file") {
+      const file = ev.target.files?.[0];
+      ev.target.value = "";
+      if (file) uploadIr(file);
+      return;
+    }
+    const irType = ev.target.closest("[data-ir-type]");
+    if (irType) {
+      state.ir.types[irType.dataset.irType] = irType.value;
+      saveIrPrefs();
+      rerunIr();
+      return;
+    }
+    const irLoss = ev.target.closest("[data-ir-loss]");
+    if (irLoss) {
+      state.ir.losses[irLoss.dataset.irLoss] = Math.max(0, Number(irLoss.value) || 0);
+      saveIrPrefs();
+      rerunIr();
+      return;
     }
     if (ev.target.id === "data-import") {
       const file = ev.target.files?.[0];
@@ -3055,11 +3884,34 @@ function bindEvents() {
     }
   });
 
+  document.addEventListener("dragover", (ev) => {
+    const zone = ev.target.closest("#ir-drop");
+    if (!zone) return;
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = "copy";
+    zone.classList.add("over");
+  });
+
+  document.addEventListener("dragleave", (ev) => {
+    const zone = ev.target.closest("#ir-drop");
+    if (zone && !zone.contains(ev.relatedTarget)) zone.classList.remove("over");
+  });
+
+  document.addEventListener("drop", (ev) => {
+    const zone = ev.target.closest("#ir-drop");
+    if (!zone) return;
+    ev.preventDefault();
+    zone.classList.remove("over");
+    const file = ev.dataTransfer?.files?.[0];
+    if (file) uploadIr(file);
+  });
+
   window.addEventListener("resize", () => {
     chartInstance?.resize();
     breakdownChart?.resize();
     historyChart?.resize();
     binanceChart?.resize();
+    iaChart?.resize();
   });
 
   let chartDrag = null;
@@ -3094,6 +3946,29 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (ev) => {
+    if (ev.target.id === "ir-drop" && (ev.key === "Enter" || ev.key === " ")) {
+      ev.preventDefault();
+      return $("#ir-file")?.click();
+    }
+    if (ev.target.id === "ia-asset-search") {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        return moveIaCombo(1);
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        return moveIaCombo(-1);
+      }
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        return chooseIaCombo(iaComboOptions()[state.ia.active]?.dataset.iaOption);
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        return closeIaCombo();
+      }
+      if (ev.key === "Tab") return closeIaCombo();
+    }
     if (ev.target.id === "asset-search") {
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
@@ -3141,16 +4016,29 @@ function bindEvents() {
         return setView(target.dataset.view);
       }
     }
-    const map = { 1: "carteira", 2: "binance", 3: "ativos", 4: "scanner", 5: "dados", 6: "ia" };
+    const map = { 1: "carteira", 2: "binance", 3: "ativos", 4: "scanner", 5: "dados", 6: "ia", 7: "ir" };
     if (map[ev.key]) setView(map[ev.key]);
   });
 }
 
 /* ---------- boot ---------- */
 
+/* Troca os blocos de skeleton da tela por um aviso quando o data.json não vem. */
+function fillSkeletonError(scope, detail = "") {
+  const blocks = [...scope.querySelectorAll("[data-skeleton]")];
+  blocks.forEach((el, i) => {
+    el.innerHTML = i === 0
+      ? `<div class="empty-state">
+          <b>Não foi possível carregar os dados</b>
+          <p>Rode <code>uv run stonks build</code> e recarregue a página.</p>
+          ${detail ? `<p class="faint">${esc(detail)}</p>` : ""}
+        </div>`
+      : "";
+  });
+}
+
 function renderView(view) {
   const d = state.data;
-  if (!d) return;
   renderedViews.add(view);
   if (view === "home") renderHome(d);
   else if (view === "carteira") {
@@ -3162,6 +4050,7 @@ function renderView(view) {
   } else if (view === "binance") renderBinance(d);
   else if (view === "ativos") renderAsset(d);
   else if (view === "scanner") renderScanner(d);
+  else if (view === "ir") renderIR();
   else if (view === "ia") renderIA(d);
   else if (view === "dados") renderData();
 }
@@ -3180,31 +4069,32 @@ function applyPayload(d) {
 }
 
 async function init() {
+  const { view: routeView, asset: routeAsset } = parseRoute();
+  // Ativa a aba da URL antes do fetch: o skeleton exibido é o da tela pedida.
+  activateView(routeView);
   try {
     const resp = await fetch("data.json", { cache: "no-cache" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     state.data = await resp.json();
-    recordHistory(state.data);
     state.asset = Object.keys(state.data.assets)[0];
     loadChartPrefs();
+    loadIrPrefs();
     applyChartHeight();
-    renderMeta(state.data);
     bindEvents();
 
-    const { view, asset } = parseRoute();
-    if (asset && state.data.assets[asset]) state.asset = asset;
-    setView(view);
+    // A carteira salva no navegador pode exigir recálculo no servidor. Espera
+    // antes de pintar para não exibir o total de exemplo por um instante.
+    const synced = await syncLocalPortfolio();
+    if (synced) state.data = synced;
+    recordHistory(state.data);
+    renderMeta(state.data);
+    if (routeAsset && state.data.assets[routeAsset]) state.asset = routeAsset;
+    setView(routeView);
     document.body.classList.add("ready");
-    // A carteira salva no navegador pode exigir um recálculo no servidor: não
-    // bloqueia a primeira pintura, atualiza o painel quando terminar.
-    initData();
   } catch (err) {
     document.body.classList.add("ready");
-    $("#hero").innerHTML = `<div class="empty-state">
-      <b>Não foi possível carregar os dados</b>
-      <p>Rode <code>uv run stonks build</code> e recarregue a página.</p>
-      <p class="faint">${err.message}</p>
-    </div>`;
+    fillSkeletonError(document.querySelector(".view.active") || document, err.message);
+    console.error("falha ao carregar data.json:", err);
   }
 }
 

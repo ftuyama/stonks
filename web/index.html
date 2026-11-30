@@ -50,6 +50,16 @@
           </svg>
           Scanner
         </button>
+        <button role="tab" id="tab-ir" aria-controls="view-ir" aria-selected="false" tabindex="-1" data-view="ir">
+          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <path d="M3 1.5h6.5L13 5v9.5H3z"/>
+            <path d="M9.5 1.5V5H13"/>
+            <path d="M5.4 11 9.4 6.4"/>
+            <circle cx="5.9" cy="7" r="1.1"/>
+            <circle cx="8.9" cy="10.4" r="1.1"/>
+          </svg>
+          IR
+        </button>
         <button role="tab" id="tab-ia" aria-controls="view-ia" aria-selected="false" tabindex="-1" data-view="ia">
           <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
             <path d="M8 1.6 9.7 6 14 7.7 9.7 9.4 8 13.8 6.3 9.4 2 7.7 6.3 6Z"/>
@@ -100,13 +110,24 @@
                 Explorar o scanner
               </button>
             </div>
-            <div class="landing-stats" id="home-stats" aria-live="polite"></div>
+            <div class="landing-stats" id="home-stats" aria-live="polite" data-skeleton>
+              <div class="sk sk-stat"></div>
+              <div class="sk sk-stat"></div>
+              <div class="sk sk-stat"></div>
+            </div>
           </div>
 
           <figure class="landing-preview" aria-label="Prévia do painel">
             <div class="preview-panel">
               <div class="preview-bar"><i></i><i></i><i></i><span>stonks · carteira</span></div>
-              <div class="preview-body" id="home-preview"></div>
+              <div class="preview-body" id="home-preview">
+                <div data-skeleton>
+                  <div class="sk sk-title"></div>
+                  <div class="sk sk-block-lg"></div>
+                  <div class="sk sk-block" style="margin-top:14px"></div>
+                  <div class="sk sk-block" style="margin-top:14px"></div>
+                </div>
+              </div>
             </div>
           </figure>
         </div>
@@ -254,32 +275,86 @@
 
       <section id="view-carteira" class="view" role="tabpanel" aria-labelledby="tab-carteira" tabindex="0">
         <section class="hero" id="hero">
-          <div class="hero-main">
+          <div class="hero-main" data-skeleton>
             <div class="sk sk-label"></div>
             <div class="sk sk-value"></div>
             <div class="sk sk-line"></div>
           </div>
-          <div class="hero-stats">
+          <div class="hero-stats" data-skeleton>
             <div class="sk sk-tile"></div>
             <div class="sk sk-tile"></div>
             <div class="sk sk-tile"></div>
             <div class="sk sk-tile"></div>
           </div>
         </section>
-        <div class="panel" id="positions"></div>
-        <div class="panel" id="portfolio-history"></div>
-        <div class="panel" id="portfolio-detail"></div>
-        <div class="panel" id="port-scenarios"></div>
+        <div class="panel" id="positions">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-rows">
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div>
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div>
+            </div>
+          </div>
+        </div>
+        <div class="panel" id="portfolio-history">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-chart"></div>
+          </div>
+        </div>
+        <div class="panel" id="portfolio-detail">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-grid">
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div>
+            </div>
+          </div>
+        </div>
+        <div class="panel" id="port-scenarios">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-grid">
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <section id="view-binance" class="view" role="tabpanel" aria-labelledby="tab-binance" tabindex="0">
-        <section class="account-hero" id="binance-summary"></section>
-        <div class="panel" id="binance-holdings"></div>
+        <section class="account-hero" id="binance-summary">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-block-lg"></div>
+          </div>
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-block"></div>
+            <div class="sk sk-block" style="margin-top:12px"></div>
+          </div>
+        </section>
+        <div class="panel" id="binance-holdings">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-rows">
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div>
+              <div class="sk"></div><div class="sk"></div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <section id="view-ativos" class="view" role="tabpanel" aria-labelledby="tab-ativos" tabindex="0">
-        <div id="asset-chips"></div>
-        <div class="panel" id="asset-head"></div>
+        <div id="asset-chips">
+          <div class="sk-chips" data-skeleton>
+            <div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div>
+          </div>
+        </div>
+        <div class="panel" id="asset-head">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-block-lg"></div>
+          </div>
+        </div>
         <div class="panel" id="asset-chart-panel">
           <div class="panel-title chart-title">
             <div>
@@ -343,31 +418,104 @@
             <div class="ind-toggles" id="indicator-toggles" role="group" aria-label="Indicadores do gráfico"></div>
             <span class="chart-hint"><span class="q" data-tip="faixa P10–P90 · arraste o gráfico para mover · arraste o eixo para escalar · duplo clique reseta" tabindex="0">?</span></span>
           </div>
-          <div id="asset-chart" class="asset-chart" role="img"></div>
+          <div id="asset-chart" class="asset-chart" role="img">
+            <div data-skeleton><div class="sk sk-chart" style="height:340px"></div></div>
+          </div>
           <div id="asset-chart-error" class="chart-error" role="alert" hidden></div>
           <div class="chart-resizer" id="chart-resizer" role="separator" aria-orientation="horizontal" aria-label="Redimensionar altura do gráfico" tabindex="0"><span></span></div>
         </div>
-        <div id="asset-cards"></div>
+        <div id="asset-cards">
+          <div class="sk-grid" data-skeleton>
+            <div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div>
+          </div>
+        </div>
       </section>
 
       <section id="view-scanner" class="view" role="tabpanel" aria-labelledby="tab-scanner" tabindex="0">
-        <div class="scan-stats" id="scanner-summary"></div>
-        <div class="toolbar" id="scanner-toolbar"></div>
-        <div class="panel" id="scanner-table"></div>
+        <div class="scan-stats" id="scanner-summary" data-skeleton>
+          <div class="sk sk-block"></div><div class="sk sk-block"></div>
+          <div class="sk sk-block"></div><div class="sk sk-block"></div>
+        </div>
+        <div class="toolbar" id="scanner-toolbar">
+          <div data-skeleton><div class="sk sk-toolbar"></div></div>
+        </div>
+        <div class="panel" id="scanner-table">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-rows">
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div>
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-ir" class="view" role="tabpanel" aria-labelledby="tab-ir" tabindex="0">
+        <div id="ir-root"></div>
       </section>
 
       <section id="view-ia" class="view" role="tabpanel" aria-labelledby="tab-ia" tabindex="0">
-        <div class="ia-disclaimer" id="ia-disclaimer"></div>
-        <div id="ia-verdict"></div>
-        <div class="ia-grid" id="ia-projection"></div>
-        <div class="panel ia-block" id="ia-actions"></div>
-        <div class="panel ia-block" id="ia-opportunities"></div>
-        <div class="panel ia-block" id="ia-deep"></div>
+        <div class="ia-disclaimer" id="ia-disclaimer">
+          <div data-skeleton><div class="sk sk-line"></div></div>
+        </div>
+        <div id="ia-verdict">
+          <div class="panel" data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-block"></div>
+            <div class="sk sk-block" style="margin-top:12px"></div>
+          </div>
+        </div>
+        <div class="ia-grid" id="ia-projection">
+          <div class="panel" data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-chart"></div>
+          </div>
+          <div class="panel" data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-chart"></div>
+          </div>
+        </div>
+        <div class="panel ia-block" id="ia-actions">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-rows"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div>
+          </div>
+        </div>
+        <div class="panel ia-block" id="ia-opportunities">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-rows"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div>
+          </div>
+        </div>
+        <div class="panel ia-block" id="ia-deep">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-rows"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div>
+          </div>
+        </div>
       </section>
 
       <section id="view-dados" class="view" role="tabpanel" aria-labelledby="tab-dados" tabindex="0">
-        <div class="panel" id="data-editor"></div>
-        <div class="panel" id="data-profile-panel"></div>
+        <div class="panel" id="data-editor">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-rows">
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div>
+            </div>
+          </div>
+        </div>
+        <div class="panel" id="data-profile-panel">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-block"></div>
+          </div>
+        </div>
+        <div class="panel" id="data-llm-panel">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-block"></div>
+          </div>
+        </div>
       </section>
     </main>
 

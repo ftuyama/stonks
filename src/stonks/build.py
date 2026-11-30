@@ -38,6 +38,7 @@ def build(
     positions: list[dict] | None = None,
     progress=None,
     profile: str = portfolio.DEFAULT_PROFILE,
+    use_llm: bool = False,
 ) -> schema.Payload:
     """Monta o payload. `progress(fase, feito, total)` alimenta o loader do terminal."""
     report = progress or (lambda _phase, _done, _total: None)
@@ -197,19 +198,14 @@ def build(
         "projection": wallet.get("projection", {}),
         "opportunities": signals.scanner_suggestions(scan, wallet["positions"], profile),
     }
-    if narrative.enabled(source):
+    if narrative.enabled(source, use_llm):
         summary = narrative.portfolio_summary(
-            {
-                "patrimonio_brl": wallet["totals"]["value_brl"],
-                "resultado_pct": wallet["totals"]["pnl_pct"],
-                "risco": wallet["risk"],
-                "exposicao": wallet["exposure"],
-                "veredito": ai["portfolio"]["verdict"],
-                "forcas": ai["portfolio"]["strengths"],
-                "riscos": ai["portfolio"]["risks"],
-                "projecao": ai["projection"],
-                "rebalanceamento": ai["portfolio"]["rebalance"],
-            }
+            _narrative_facts(
+                wallet,
+                ai["portfolio"],
+                {t: signals_by_ticker[t] for t in held if t in signals_by_ticker},
+                profile,
+            )
         )
         if summary:
             ai["mode"] = "llm"
@@ -233,6 +229,53 @@ def build(
         "assets": assets,
         "scan": scan,
     })
+
+
+def _narrative_facts(wallet: dict, review: dict, signals: dict[str, dict], profile: str) -> dict:
+    """Fatos com contexto para a narração: o que pesa, não o payload inteiro."""
+    projection = (wallet.get("projection") or {}).get("90") or {}
+    risk = wallet.get("risk") or {}
+    return {
+        "perfil": profile,
+        "patrimonio_brl": wallet["totals"]["value_brl"],
+        "resultado_desde_compra_brl": wallet["totals"]["pnl_brl"],
+        "resultado_desde_compra_pct": wallet["totals"]["pnl_pct"],
+        "variacao_dia_brl": wallet["totals"]["day_pnl_brl"],
+        "posicoes": [
+            {
+                "ativo": p["ticker"],
+                "nome": p["name"],
+                "classe": p["class"],
+                "peso_pct": p["weight"],
+                "contribuicao_brl": p["pnl_brl"],
+                "resultado_desde_compra_pct": p["pnl_pct"],
+                "leitura": (signals.get(p["ticker"]) or {}).get("action"),
+            }
+            for p in wallet["positions"]
+        ],
+        "alocacao_pct": [
+            {"classe": a["label"], "peso_pct": a["weight"]} for a in wallet.get("allocation", [])
+        ],
+        "exposicao": wallet.get("exposure"),
+        "risco": {
+            "volatilidade_anual_pct": risk.get("vol_annual"),
+            "queda_maxima_pct": risk.get("max_drawdown"),
+            "perda_em_dia_ruim_brl": risk.get("var95_1d_brl"),
+        },
+        "cenario_90d": {
+            "ruim_brl": projection.get("p10_price"),
+            "tipico_brl": projection.get("p50_price"),
+            "bom_brl": projection.get("p90_price"),
+            "chance_de_alta_pct": projection.get("prob_up"),
+        },
+        "veredito": review.get("verdict"),
+        "a_favor": review.get("strengths"),
+        "atencao": review.get("risks"),
+        "ajustes": [
+            {k: r[k] for k in ("ticker", "action", "from_weight", "to_weight")}
+            for r in review.get("rebalance", [])
+        ],
+    }
 
 
 def write(payload: dict) -> None:
