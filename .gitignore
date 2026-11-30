@@ -4,6 +4,6 @@ __pycache__/
 *.pyc
 data/cache/
 web/data.json
-web/series.json
+web/series/
 .tmp/
 .DS_Store

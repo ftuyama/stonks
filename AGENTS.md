@@ -11,10 +11,24 @@ uv sync
 uv run stonks build          # gera web/data.json (mock)
 uv run stonks build --live   # APIs públicas: Yahoo, Binance, BCB, F&G, fundamentus
 uv run stonks serve --watch  # serve em :8787 e reconstrói ao editar data/*.csv
+uv run pytest -q             # testes essenciais
+uv run ruff check .          # lint mínimo
 ```
 
-Não há suíte de testes nem linter configurado. Verifique mudanças rodando `build` e
-conferindo a saída/servindo a página.
+Antes de fechar uma mudança, rode `pytest` e `ruff`, além de `build` ou `serve` quando
+ela mexer no payload ou na UI.
+
+## Testes e lint
+
+Suíte mínima e intencional: só o que protege contrato e dinheiro — contrato do payload
+sem NaN, P&L em reais, exclusão de cotação simulada, mock determinístico e fallback
+sintético. Não adicione teste para detalhe cosmético, não persiga cobertura e não crie
+fixtures/fábricas sem necessidade.
+
+O `ruff` roda apenas `E9` e `F` (erro de sintaxe, nome indefinido, import morto).
+Formatação não é exigida e `ruff format` não deve ser aplicado ao repo. O CI
+(`.github/workflows/ci.yml`) roda `ruff check .` e `pytest -q` em push na `main` e em
+pull requests; não amplie a matriz nem adicione etapas sem pedido explícito.
 
 ## Layout
 
@@ -23,11 +37,14 @@ conferindo a saída/servindo a página.
 - `src/stonks/portfolio.py` — posições, P&L, alocação, risco
 - `src/stonks/build.py` — monta o payload de `web/data.json`
 - `src/stonks/cli.py` — `build` | `serve`; API local `GET/POST /api/portfolio` da aba Dados
+- `src/stonks/schema.py` — contrato do payload e sanitização (NaN → `null`)
 - `src/stonks/config.py` — paths e leitura manual do `.env`
 - `src/stonks/cache.py` — cache dos JSONs em `data/cache/` (TTL 1 h)
+- `tests/` — suíte mínima (contrato, P&L, proveniência, mock determinístico)
 - `web/` — `index.html`, `theme.css`, `app.js`; `app.js` concentra a UI
 - `data/` — `universe.csv` é entrada editável; `cache/`, `web/data.json` e
-  `web/series.json` são gerados (este último sob demanda, só na aba Ativos).
+  `web/series/<TICKER>.json` são gerados (um arquivo de velas por ativo, baixado sob
+  demanda na aba Ativos).
 
 ## Convenções
 

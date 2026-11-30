@@ -22,10 +22,14 @@ uv run stonks build --live   # usa as APIs públicas (B3, Binance, PTAX, F&G)
 uv run stonks serve --watch  # reconstrói ao editar data/universe.csv
 ```
 
-Sem `--live`, tudo é **simulado**: séries determinísticas geradas localmente, com aviso
+A fonte também pode vir do ambiente: `STONKS_SOURCE=mock|live` no `.env` ou na linha de
+comando. O `--live` do subcomando tem precedência.
+
+Sem fonte ao vivo, tudo é **simulado**: séries determinísticas geradas localmente, com aviso
 visível na página. `--live` usa Yahoo Finance (B3), `data-api.binance.vision` (cripto),
 BCB (PTAX) e alternative.me (Fear & Greed) — todas sem chave. A primeira execução ao vivo
-leva ~90 s; depois o cache de 1 h em `data/cache/` acelera.
+leva ~90 s; depois o cache de 1 h em `data/cache/` acelera. Se um provedor falhar, o ativo
+aparece marcado como **simulado** e a posição correspondente fica fora do P&L.
 
 ## Site público
 
@@ -53,6 +57,14 @@ carteira salva, use `serve`.
 A validação é feita pelo servidor: ticker, classe e moeda válidos, quantidade e preço médio
 não negativos e sem tickers repetidos.
 
+**Exportar** baixa as linhas visíveis como JSON (backup do `localStorage`); **Importar** lê
+esse arquivo de volta para o editor, e o rascunho só vale depois de **Salvar**. Útil para
+trocar de navegador ou guardar uma cópia antes de mexer na carteira.
+
+A aba **Carteira** guarda um ponto por dia do patrimônio no `localStorage` e desenha a
+evolução no gráfico depois do segundo dia de uso; o histórico é local, não vai para o
+`data.json`.
+
 ## Universo do scanner
 
 `data/universe.csv` define os 75 ativos monitorados (Ibovespa, ETFs, cripto e moedas).
@@ -66,6 +78,7 @@ Copie `.env.example` para `.env`:
 - `BRAPI_TOKEN` — opcional. Fundamentos vêm do fundamentus.com.br (P/L, P/VP, DY, ROE,
   payout e crescimento de receita), que não exige token; a brapi entra como fallback se o
   fundamentus falhar. O plano gratuito da brapi expõe só P/L.
+- `STONKS_SOURCE` — `mock` (padrão) ou `live`; equivale ao `--live` do comando.
 - `BINANCE_API_KEY` / `BINANCE_API_SECRET` — leem os saldos spot na aba **Binance**,
   separada da carteira da aba Dados. Use chave somente leitura (Enable Reading), sem trade nem
   saque.
@@ -106,12 +119,21 @@ src/stonks/
   sources.py     # mock determinístico + Yahoo/Binance/BCB/F&G/brapi
   analytics.py   # indicadores, regime, score, cenários
   portfolio.py   # posições, P&L, alocação, risco
-  build.py       # monta web/data.json e web/series.json
+  schema.py      # contrato e sanitização do payload
+  build.py       # monta web/data.json e web/series/
   cli.py         # build | serve
+tests/           # pytest dos cálculos e do contrato do payload
 web/
   index.html, theme.css, app.js, vendor/echarts.min.js
 data/
   universe.csv, cache/
+```
+
+Testes e lint (o CI roda os dois em cada push):
+
+```bash
+uv run pytest -q
+uv run ruff check .
 ```
 
 Nada aqui é recomendação de investimento.

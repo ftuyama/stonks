@@ -74,10 +74,10 @@ def _price(value: float) -> float:
     return round(value, 4 if abs(value) < 1 else 2)
 
 
-def scenarios(close: pd.Series) -> dict:
+def scenarios(close: pd.Series, horizons: tuple[int, ...] = HORIZONS) -> dict:
     """Distribuição empírica de retornos por horizonte — cenário, não previsão."""
     out = {}
-    for h in HORIZONS:
+    for h in horizons:
         sample = close.pct_change(h).dropna()
         if sample.empty:
             continue

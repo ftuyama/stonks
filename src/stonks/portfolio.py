@@ -12,6 +12,8 @@ from . import analytics
 CLASSES = {"acao", "etf", "crypto", "cash"}
 CLASS_NAMES = {"acao": "Ações", "etf": "ETFs", "crypto": "Cripto", "cash": "Caixa"}
 CURRENCIES = {"BRL", "USDT"}
+PROFILES = ("conservador", "moderado", "agressivo")
+DEFAULT_PROFILE = "moderado"
 _TICKER = re.compile(r"[A-Z0-9.\-]{1,15}")
 
 DEFAULT_POSITIONS = [
@@ -40,6 +42,13 @@ def normalize(rows) -> list[dict]:
         seen.add(pos["ticker"])
         out.append(pos)
     return out
+
+
+def normalize_profile(value) -> str:
+    profile = str(value or DEFAULT_PROFILE).strip().lower()
+    if profile not in PROFILES:
+        raise ValueError(f"perfil deve ser um de {', '.join(PROFILES)}")
+    return profile
 
 
 def _position(row: dict, line: int) -> dict:
@@ -75,11 +84,19 @@ def _number(value, message: str) -> float:
 
 def build(rows: list[dict], market: dict, ptax: float, returns: dict[str, pd.Series]) -> dict:
     positions = []
+    excluded = []
     series = {}
     for row in rows:
         ticker = row["ticker"]
         m = market.get(ticker)
         if m is None:
+            continue
+        if m.get("synthetic"):
+            excluded.append({
+                "ticker": ticker,
+                "name": m["name"],
+                "reason": "cotação simulada: sem preço ao vivo para calcular o P&L",
+            })
             continue
         fx = ptax if row["currency"] == "USDT" else 1.0
         price_brl = m["price_brl"]
@@ -122,6 +139,9 @@ def build(rows: list[dict], market: dict, ptax: float, returns: dict[str, pd.Ser
     # scenarios() espera uma série de preços: usa o equity sintético da carteira.
     equity = (1.0 + port_returns.fillna(0.0)).cumprod()
 
+    # Projeção da carteira em 3 e 6 meses: mesma distribuição histórica, prazos maiores.
+    projection = analytics.horizon_cards(analytics.scenarios(equity, (90, 180)), total_value)
+
     allocation = _allocation(positions, "class")
     by_asset = _allocation(positions, "ticker")
     currency = _allocation(positions, "currency")
@@ -145,6 +165,8 @@ def build(rows: list[dict], market: dict, ptax: float, returns: dict[str, pd.Ser
         "currency": currency,
         "exposure": {"crypto": round(crypto_weight, 1), "usd_linked": round(usd_linked, 1)},
         "scenarios": analytics.horizon_cards(analytics.scenarios(equity), total_value),
+        "projection": projection,
+        "excluded": excluded,
     }
 
 

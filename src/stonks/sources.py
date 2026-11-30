@@ -8,16 +8,19 @@ API assinada e fica separada da carteira do CSV.
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import hmac
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from urllib.parse import urlencode
 
-import numpy as np
 import httpx
+import numpy as np
 import pandas as pd
 
 from . import cache
@@ -218,7 +221,7 @@ def _live_candles(ticker: str, klass: str | None = None) -> pd.DataFrame:
 def candles(ticker: str, source: str, days: int = 760, klass: str | None = None) -> pd.DataFrame:
     if source == "mock":
         return _mock_candles(ticker, days, klass)
-    cached = cache.read(f"candles_{ticker}", ttl=3600)
+    cached = cache.read(f"candles_{source}_{ticker}", ttl=3600)
     if cached:
         df = pd.DataFrame(cached["rows"], index=pd.to_datetime(cached["index"]))
         return df
@@ -226,8 +229,11 @@ def candles(ticker: str, source: str, days: int = 760, klass: str | None = None)
         df = _live_candles(ticker, klass)
     except Exception:
         # Não cacheia o fallback simulado: ele seria servido como real pela próxima hora.
-        return _mock_candles(ticker, days, klass)
-    cache.write(f"candles_{ticker}", {"index": [d.isoformat() for d in df.index], "rows": df.to_dict("records")})
+        # A marca `synthetic` impede que o build use esse preço como cotação real.
+        df = _mock_candles(ticker, days, klass)
+        df.attrs["synthetic"] = True
+        return df
+    cache.write(f"candles_{source}_{ticker}", {"index": [d.isoformat() for d in df.index], "rows": df.to_dict("records")})
     return df
 
 
@@ -236,7 +242,12 @@ def _live_intraday(ticker: str) -> pd.DataFrame:
         # 720 velas de 1 h cobrem os últimos 30 dias.
         resp = _get(f"{BINANCE}/api/v3/klines", {"symbol": ticker, "interval": "1h", "limit": 720})
         rows = resp.json()
-        idx = pd.to_datetime([r[0] for r in rows], unit="ms")
+        # A Binance devolve epoch em UTC; o gráfico usa hora de Brasília, como o Yahoo.
+        idx = (
+            pd.to_datetime([r[0] for r in rows], unit="ms", utc=True)
+            .tz_convert("America/Sao_Paulo")
+            .tz_localize(None)
+        )
         df = pd.DataFrame(rows, index=idx, columns=[
             "open_time", "open", "high", "low", "close", "volume",
             "close_time", "qav", "trades", "tbb", "tbq", "ignore",
@@ -263,20 +274,25 @@ def _live_intraday(ticker: str) -> pd.DataFrame:
 def intraday(ticker: str, source: str, days: int = 30) -> pd.DataFrame:
     if source == "mock":
         return _mock_intraday(ticker, days)
-    cached = cache.read(f"intraday_{ticker}", ttl=3600)
+    cached = cache.read(f"intraday_{source}_{ticker}", ttl=3600)
     if cached:
         df = pd.DataFrame(cached["rows"], index=pd.to_datetime(cached["index"]))
         return df
     try:
         df = _live_intraday(ticker)
     except Exception:
-        return _mock_intraday(ticker, days)
-    cache.write(f"intraday_{ticker}", {"index": [d.isoformat() for d in df.index], "rows": df.to_dict("records")})
+        df = _mock_intraday(ticker, days)
+        df.attrs["synthetic"] = True
+        return df
+    cache.write(f"intraday_{source}_{ticker}", {"index": [d.isoformat() for d in df.index], "rows": df.to_dict("records")})
     return df
 
 
 def fundamentals(
-    tickers: list[str], source: str, etf_tickers: set[str] | None = None
+    tickers: list[str],
+    source: str,
+    etf_tickers: set[str] | None = None,
+    on_done=None,
 ) -> dict[str, dict | None]:
     etfs = etf_tickers or set()
     if source == "mock":
@@ -289,14 +305,24 @@ def fundamentals(
     token = os.environ.get("BRAPI_TOKEN")
     out: dict[str, dict | None] = {}
     equities = [t for t in tickers if not is_crypto(t) and t not in etfs]
-    for t in equities:
+
+    def fetch(t: str) -> dict | None:
         fund = cache.read(f"fundamentals_{t}", FUNDAMENTALS_TTL)
         if not fund:
             fund = _clean(_fundamentus(t) or _brapi(t, token))
             if fund:
                 cache.write(f"fundamentals_{t}", fund)
-        if fund:
-            out[t] = fund
+        return fund
+
+    # Cada ativo é uma requisição HTTP: em série, 47 ações custam mais de um minuto.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(fetch, t): t for t in equities}
+        for done, future in enumerate(as_completed(futures), 1):
+            fund = future.result()
+            if fund:
+                out[futures[future]] = fund
+            if on_done:
+                on_done(done, len(equities))
     return {t: out.get(t) for t in tickers}
 
 
@@ -369,12 +395,12 @@ def binance_account(ptax: float) -> dict:
             raw = _signed_get("/api/v3/account", key, secret)
             cache.write("binance_account", raw)
         except Exception as exc:
-            return _binance_error(f"Falha ao ler a conta Binance: {exc}", configured=True)
+            return _binance_failure(exc, "ler a conta")
 
     try:
         prices = _binance_prices()
     except Exception as exc:
-        return _binance_error(f"Falha ao cotar ativos na Binance: {exc}", configured=True)
+        return _binance_failure(exc, "cotar os ativos")
 
     rows, unpriced = [], []
     for balance in raw.get("balances", []):
@@ -457,19 +483,54 @@ def _binance_price(asset: str, prices: dict[str, float]) -> float | None:
     return prices.get(f"{asset}USDT")
 
 
-def _binance_error(reason: str, configured: bool) -> dict:
-    return {"ok": False, "configured": configured, "reason": reason, "assets": []}
+def _binance_error(
+    reason: str,
+    configured: bool,
+    code: int | None = None,
+    detail: str | None = None,
+) -> dict:
+    return {
+        "ok": False,
+        "configured": configured,
+        "reason": reason,
+        "code": code,
+        "detail": detail,
+        "assets": [],
+    }
+
+
+def _binance_failure(exc: Exception, action: str) -> dict:
+    """Traduz a falha HTTP em uma mensagem curta para a tela; guarda o texto bruto à parte."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 451:
+        reason = (
+            "A Binance bloqueia o acesso desta região. A API spot não responde aqui, "
+            "então a conta não pode ser lida; a carteira do CSV não é afetada."
+        )
+    elif status in (401, 403):
+        reason = (
+            "A Binance recusou a chave. Confira BINANCE_API_KEY e BINANCE_API_SECRET "
+            "no .env e se a chave tem permissão de leitura."
+        )
+    elif status in (418, 429):
+        reason = "A Binance limitou as requisições. Tente de novo em alguns minutos."
+    elif status is not None and status >= 500:
+        reason = "A Binance está instável. Tente de novo em instantes."
+    elif status is not None:
+        reason = f"A Binance não aceitou o pedido para {action}."
+    else:
+        reason = f"Não foi possível conectar à Binance ao {action}. Verifique a rede e tente de novo."
+    return _binance_error(reason, configured=True, code=status, detail=f"{type(exc).__name__}: {exc}")
 
 
 def _signed_get(path: str, key: str, secret: str, extra: dict | None = None) -> dict | list:
     params = {"timestamp": int(time.time() * 1000), "recvWindow": 5000, **(extra or {})}
     query = urlencode(params)
     signature = hmac.new(secret.encode(), query.encode(), hashlib.sha256).hexdigest()
-    resp = httpx.get(
+    resp = _http().get(
         f"{BINANCE_API}{path}",
         params={**params, "signature": signature},
         headers={"X-MBX-APIKEY": key},
-        timeout=15,
     )
     resp.raise_for_status()
     return resp.json()
@@ -649,7 +710,29 @@ def meta(source: str) -> dict:
 
 
 def _get(url: str, params: dict):
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; stonks/0.1)"}
-    resp = httpx.get(url, params=params, headers=headers, timeout=15, follow_redirects=True)
+    resp = _http().get(url, params=params)
     resp.raise_for_status()
     return resp
+
+
+_CLIENT: httpx.Client | None = None
+_CLIENT_LOCK = threading.Lock()
+
+
+def _http() -> httpx.Client:
+    """Cliente único: reaproveita a conexão entre as requisições.
+
+    Cada `httpx.get` avulso paga DNS + handshake TLS (~0,5-1 s), o que domina o boot
+    no modo live; com keep-alive a mesma série cai para ~100 ms.
+    """
+    global _CLIENT
+    with _CLIENT_LOCK:
+        if _CLIENT is None:
+            _CLIENT = httpx.Client(
+                headers={"User-Agent": "Mozilla/5.0 (compatible; stonks/0.1)"},
+                timeout=15,
+                follow_redirects=True,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=16),
+            )
+            atexit.register(_CLIENT.close)
+        return _CLIENT

@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import csv
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import pandas as pd
 
-from . import analytics, portfolio, sources
+from . import analytics, narrative, portfolio, schema, signals, sources
 from .config import DATA, WEB, load_env
 
 
@@ -17,20 +17,33 @@ def load_universe() -> list[dict]:
         return [{"ticker": r["ticker"], "class": r["class"], "name": r["name"]} for r in csv.DictReader(fh)]
 
 
-def _fetch_candles(tickers: list[str], source: str, classes: dict[str, str]) -> dict[str, pd.DataFrame]:
+def _fetch_candles(
+    tickers: list[str], source: str, classes: dict[str, str], report=None
+) -> dict[str, pd.DataFrame]:
     """Busca os candles em paralelo: no modo live cada ticker é uma requisição HTTP."""
+    frames: dict[str, pd.DataFrame] = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return dict(zip(tickers, pool.map(lambda t: sources.candles(t, source, klass=classes.get(t)), tickers)))
+        futures = {
+            pool.submit(sources.candles, t, source, klass=classes.get(t)): t for t in tickers
+        }
+        for done, future in enumerate(as_completed(futures), 1):
+            frames[futures[future]] = future.result()
+            if report:
+                report("cotações", done, len(tickers))
+    return {t: frames[t] for t in tickers}
 
 
-def _fetch_intraday(tickers: list[str], source: str) -> dict[str, pd.DataFrame]:
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        return dict(zip(tickers, pool.map(lambda t: sources.intraday(t, source), tickers)))
-
-
-def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
+def build(
+    source: str = "mock",
+    positions: list[dict] | None = None,
+    progress=None,
+    profile: str = portfolio.DEFAULT_PROFILE,
+) -> schema.Payload:
+    """Monta o payload. `progress(fase, feito, total)` alimenta o loader do terminal."""
+    report = progress or (lambda _phase, _done, _total: None)
     load_env()
     universe = load_universe()
+    report("universo", len(universe), len(universe))
     positions = portfolio.load_positions() if positions is None else positions
     meta = sources.meta(source)
 
@@ -43,11 +56,14 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
     classes = {item["ticker"]: item["class"] for item in [*universe, *positions]}
     equity_tickers = [t for t in tickers if classes.get(t) != "moeda"]
 
-    frames = _fetch_candles(tickers, source, classes)
-    intraday = _fetch_intraday(equity_tickers, source)
+    frames = _fetch_candles(tickers, source, classes, report)
     etf_tickers = {item["ticker"] for item in universe if item["class"] == "etf"}
+    fund_tickers = [t for t in equity_tickers if not sources.is_crypto(t)]
     funds = sources.fundamentals(
-        [t for t in equity_tickers if not sources.is_crypto(t)], source, etf_tickers
+        fund_tickers,
+        source,
+        etf_tickers,
+        on_done=lambda done, total: report("fundamentos", done, total),
     )
 
     market: dict[str, dict] = {}
@@ -62,6 +78,7 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
             "price_brl": price * meta["ptax"] if is_crypto else price,
             "day_change": round(float(close.iloc[-1] / close.iloc[-2] - 1) * 100, 2),
             "spark": [_price(float(v)) for v in close.tail(60)],
+            "synthetic": bool(df.attrs.get("synthetic")),
         }
         returns[t] = close.pct_change()
 
@@ -81,6 +98,8 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
             }
 
     wallet = portfolio.build(positions, market, meta["ptax"], returns)
+    if source == "live":
+        report("binance", 0, 0)
     account = (
         sources.binance_account(meta["ptax"])
         if source == "live"
@@ -92,30 +111,50 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
         }
     )
     assets = {}
-    for t in tickers:
+    held = {p["ticker"]: p for p in wallet["positions"]}
+    signals_by_ticker: dict[str, dict] = {}
+    for i, t in enumerate(tickers, 1):
         df = frames[t]
         fund = funds.get(t)
         m = analytics.metrics(df)
         scen = analytics.scenarios(df["close"])
+        cards = analytics.horizon_cards(scen, m["price"])
+        sc = analytics.score(m, fund)
+        fa = analytics.fundamental_analysis(fund, meta["selic"])
+        sig = signals.asset_signal(
+            metrics=m,
+            score=sc,
+            fundamentals=fund,
+            analysis=fa,
+            scenarios=cards,
+            klass=classes.get(t, "acao"),
+            position=held.get(t),
+            profile=profile,
+        )
+        signals_by_ticker[t] = sig
         assets[t] = {
             "ticker": t,
             "name": market[t]["name"],
             "class": classes.get(t, "acao"),
             "currency": "US$" if sources.is_crypto(t) else "R$",
+            # A fonte de cripto negocia em USDT; o painel converte para BRL pela PTAX.
+            "price_unit": "USDT" if sources.is_crypto(t) else "R$",
             "price": m["price"],
             "price_brl": round(market[t]["price_brl"], 2),
             "metrics": m,
             "fundamentals": fund,
             "fundamentals_reason": None if fund else _reason(t, source, classes.get(t, "acao")),
-            "fundamental_analysis": analytics.fundamental_analysis(fund, meta["selic"]),
-            "score": analytics.score(m, fund),
-            "scenarios": analytics.horizon_cards(scen, m["price"]),
-            "candles": _candles(df),
-            "candles_h": _candles_intraday(intraday[t]) if t in intraday else [],
+            "fundamental_analysis": fa,
+            "score": sc,
+            "scenarios": cards,
+            "signal": sig,
+            "synthetic": market[t]["synthetic"],
+            "candles": _serialize(df, "%Y-%m-%d"),
         }
+        report("indicadores", i, len(tickers))
 
     scan = []
-    for item in universe:
+    for i, item in enumerate(universe, 1):
         t = item["ticker"]
         if t not in frames:
             continue
@@ -144,23 +183,39 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
             "roe": fund.get("roe") if fund else None,
             "score": sc["total"],
             "score_label": sc["label"],
+            "synthetic": market[t]["synthetic"],
         })
+        report("scanner", i, len(universe))
     scan.sort(key=lambda a: -a["score"])
 
-    notices = []
-    if source == "mock":
-        notices.append("Dados simulados: séries geradas localmente, sem valor de mercado.")
-    else:
-        fund_data = [f for f in funds.values() if f and any(v is not None for v in f.values())]
-        if not fund_data:
-            notices.append("Fundamentos indisponíveis: defina BRAPI_TOKEN no .env.")
-        elif not any(f.get("dy") is not None for f in fund_data):
-            notices.append(
-                "Fundamentos parciais: o plano gratuito da brapi expõe só P/L; "
-                "P/VP, DY e ROE ficam fora do score."
-            )
+    ai = {
+        "mode": "regras",
+        "disclaimer": signals.DISCLAIMER,
+        "portfolio": signals.portfolio_review(
+            wallet, {t: signals_by_ticker[t] for t in held if t in signals_by_ticker}, profile
+        ),
+        "projection": wallet.get("projection", {}),
+        "opportunities": signals.scanner_suggestions(scan, wallet["positions"], profile),
+    }
+    if narrative.enabled(source):
+        summary = narrative.portfolio_summary(
+            {
+                "patrimonio_brl": wallet["totals"]["value_brl"],
+                "resultado_pct": wallet["totals"]["pnl_pct"],
+                "risco": wallet["risk"],
+                "exposicao": wallet["exposure"],
+                "veredito": ai["portfolio"]["verdict"],
+                "forcas": ai["portfolio"]["strengths"],
+                "riscos": ai["portfolio"]["risks"],
+                "projecao": ai["projection"],
+                "rebalanceamento": ai["portfolio"]["rebalance"],
+            }
+        )
+        if summary:
+            ai["mode"] = "llm"
+            ai["summary"] = summary
 
-    return {
+    return schema.check({
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "source": source,
         "meta": {
@@ -169,32 +224,51 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
             "fear_greed": meta["fear_greed"],
             "fear_greed_label": meta["fear_greed_label"],
             "universe": len(scan),
-            "notices": notices,
         },
         "horizons": list(analytics.HORIZONS),
         "logos": _logos(),
         "portfolio": wallet,
         "binance": account,
+        "ai": ai,
         "assets": assets,
         "scan": scan,
-    }
+    })
 
 
 def write(payload: dict) -> None:
-    """Separa séries e candles: só a aba Ativos precisa deles, e são ~75% do peso."""
+    """Um arquivo de velas por ativo: a aba Ativos baixa só o papel que está na tela."""
     WEB.mkdir(parents=True, exist_ok=True)
-    heavy = ("candles", "candles_h")
-    assets = {
-        t: {k: v for k, v in a.items() if k not in heavy}
-        for t, a in payload["assets"].items()
-    }
-    series = {
-        t: {k: a[k] for k in heavy if k in a}
-        for t, a in payload["assets"].items()
-    }
+    folder = WEB / "series"
+    folder.mkdir(exist_ok=True)
+    assets = {t: {k: v for k, v in a.items() if k != "candles"} for t, a in payload["assets"].items()}
     core = {**payload, "assets": assets}
-    (WEB / "data.json").write_text(json.dumps(core, separators=(",", ":"), ensure_ascii=False))
-    (WEB / "series.json").write_text(json.dumps(series, separators=(",", ":"), ensure_ascii=False))
+    (WEB / "data.json").write_text(
+        json.dumps(core, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    )
+    keep = set()
+    for ticker, asset in payload["assets"].items():
+        path = folder / f"{ticker}.json"
+        path.write_text(
+            json.dumps({"candles": asset["candles"]}, separators=(",", ":"), ensure_ascii=False)
+        )
+        keep.add(path.name)
+    # Ticker que saiu da carteira/universo não pode deixar arquivo para trás.
+    for path in folder.glob("*.json"):
+        if path.name not in keep:
+            path.unlink()
+    legacy = WEB / "series.json"
+    if legacy.exists():
+        legacy.unlink()
+
+
+def intraday_series(ticker: str, source: str) -> list[list]:
+    """Velas de 1 h sob demanda: o boot não busca mais intraday, só a aba Ativos pede."""
+    classes = {
+        item["ticker"]: item["class"] for item in [*portfolio.load_positions(), *load_universe()]
+    }
+    if classes.get(ticker) == "moeda":
+        return []
+    return _serialize(sources.intraday(ticker, source), "%Y-%m-%d %H:%M")
 
 
 def _logos() -> dict[str, str]:
@@ -227,15 +301,9 @@ def _price(value: float) -> float:
     return round(value, 4 if abs(value) < 1 else 2)
 
 
-def _candles(df: pd.DataFrame) -> list[list]:
+def _serialize(df: pd.DataFrame, stamp: str) -> list[list]:
+    """Uma linha por candle; `to_numpy` evita o custo por célula do `iterrows`."""
     return [
-        [d.strftime("%Y-%m-%d"), r.open, r.high, r.low, r.close, round(float(r.volume), 0)]
-        for d, r in df.iterrows()
-    ]
-
-
-def _candles_intraday(df: pd.DataFrame) -> list[list]:
-    return [
-        [d.strftime("%Y-%m-%d %H:%M"), r.open, r.high, r.low, r.close, round(float(r.volume), 0)]
-        for d, r in df.iterrows()
+        [d.strftime(stamp), o, h, lo, c, round(v, 0)]
+        for d, (o, h, lo, c, v) in zip(df.index, df.to_numpy().tolist(), strict=True)
     ]
