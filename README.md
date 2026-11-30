@@ -55,8 +55,9 @@ não negativos e sem tickers repetidos.
 
 ## Universo do scanner
 
-`data/universe.csv` define os 68 ativos monitorados (Ibovespa, ETFs e cripto).
-Acrescentar linhas basta.
+`data/universe.csv` define os 75 ativos monitorados (Ibovespa, ETFs, cripto e moedas).
+Acrescentar linhas basta. As moedas (`class` `moeda`, ex.: `USDBRL`) vêm do Yahoo no
+formato `USDBRL=X`, aparecem no Scanner e abrem o gráfico ao clicar.
 
 ## Credenciais (opcionais)
 

@@ -46,27 +46,32 @@ def metrics(df: pd.DataFrame) -> dict:
         return float(close.iloc[-1] / close.iloc[-1 - days] - 1) * 100
 
     return {
-        "price": round(last, 2),
+        "price": _price(last),
         "day_change": round(float(rets.iloc[-1]) * 100, 2),
         "ret_7d": round(ret(5), 2),
         "ret_30d": round(ret(21), 2),
         "ret_90d": round(ret(63), 2),
         "ret_365d": round(ret(252), 2),
-        "high52": round(high52, 2),
-        "low52": round(low52, 2),
+        "high52": _price(high52),
+        "low52": _price(low52),
         "dd_from_high": round((last / high52 - 1) * 100, 2),
         "vol30": round(float(rets.tail(30).std()) * np.sqrt(252) * 100, 1),
         "vol90": round(float(rets.tail(90).std()) * np.sqrt(252) * 100, 1),
         "atr_pct": round(float(atr(df).iloc[-1]) / last * 100, 2),
         "rsi": round(float(rsi(close).iloc[-1]), 1),
         "macd_hist": round(float(macd_hist.iloc[-1]), 3),
-        "sma20": round(float(sma20.iloc[-1]), 2),
-        "sma50": round(float(sma50.iloc[-1]), 2),
-        "sma200": round(float(sma200.iloc[-1]), 2),
+        "sma20": _price(float(sma20.iloc[-1])),
+        "sma50": _price(float(sma50.iloc[-1])),
+        "sma200": _price(float(sma200.iloc[-1])),
         "sma50_slope": round(slope, 2),
         "trend": trend,
         "zscore200": round(float((last - sma200.iloc[-1]) / close.tail(200).std()), 2),
     }
+
+
+def _price(value: float) -> float:
+    """Câmbio e cripto baratas precisam de mais casas que R$ 0,01."""
+    return round(value, 4 if abs(value) < 1 else 2)
 
 
 def scenarios(close: pd.Series) -> dict:
@@ -94,10 +99,13 @@ def score(m: dict, fund: dict | None) -> dict:
     def add(name: str, points: float, max_points: float, why: str, available: bool = True):
         parts.append({"name": name, "points": round(points, 1), "max": max_points, "why": why, "available": available})
 
+    def preco(v: float) -> str:
+        return _br(v, 4 if abs(v) < 1 else 2)
+
     add("preço > SMA200", 14 if m["price"] > m["sma200"] else 0, 14,
-        f"preço R$ {m['price']:.2f} vs SMA200 R$ {m['sma200']:.2f}")
+        f"preço R$ {preco(m['price'])} vs SMA200 R$ {preco(m['sma200'])}")
     add("SMA50 > SMA200", 13 if m["sma50"] > m["sma200"] else 0, 13,
-        f"SMA50 R$ {m['sma50']:.2f} vs SMA200 R$ {m['sma200']:.2f}")
+        f"SMA50 R$ {preco(m['sma50'])} vs SMA200 R$ {preco(m['sma200'])}")
     add("inclinação SMA50", 13 if m["sma50_slope"] > 0 else 0, 13, f"{m['sma50_slope']:+.2f}% em 20 pregoes")
 
     rsi_pts = 10 if 45 <= m["rsi"] <= 70 else (5 if m["rsi"] < 45 else 0)
@@ -265,9 +273,9 @@ def horizon_cards(scen: dict, price: float) -> dict:
     return {
         h: {
             **data,
-            "p10_price": round(price * (1 + data["p10"] / 100), 2),
-            "p50_price": round(price * (1 + data["p50"] / 100), 2),
-            "p90_price": round(price * (1 + data["p90"] / 100), 2),
+            "p10_price": _price(price * (1 + data["p10"] / 100)),
+            "p50_price": _price(price * (1 + data["p50"] / 100)),
+            "p90_price": _price(price * (1 + data["p90"] / 100)),
         }
         for h, data in scen.items()
     }

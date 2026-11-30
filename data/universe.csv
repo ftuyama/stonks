@@ -67,3 +67,10 @@ LINKUSDT,crypto,Chainlink
 DOTUSDT,crypto,Polkadot
 LTCUSDT,crypto,Litecoin
 TRXUSDT,crypto,Tron
+USDBRL,moeda,Dólar americano
+EURBRL,moeda,Euro
+GBPBRL,moeda,Libra esterlina
+JPYBRL,moeda,Iene japonês
+CHFBRL,moeda,Franco suíço
+CADBRL,moeda,Dólar canadense
+AUDBRL,moeda,Dólar australiano

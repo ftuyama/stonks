@@ -17,10 +17,15 @@ def load_universe() -> list[dict]:
         return [{"ticker": r["ticker"], "class": r["class"], "name": r["name"]} for r in csv.DictReader(fh)]
 
 
-def _fetch_candles(tickers: list[str], source: str) -> dict[str, pd.DataFrame]:
+def _fetch_candles(tickers: list[str], source: str, classes: dict[str, str]) -> dict[str, pd.DataFrame]:
     """Busca os candles em paralelo: no modo live cada ticker é uma requisição HTTP."""
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return dict(zip(tickers, pool.map(lambda t: sources.candles(t, source), tickers)))
+        return dict(zip(tickers, pool.map(lambda t: sources.candles(t, source, klass=classes.get(t)), tickers)))
+
+
+def _fetch_intraday(tickers: list[str], source: str) -> dict[str, pd.DataFrame]:
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(zip(tickers, pool.map(lambda t: sources.intraday(t, source), tickers)))
 
 
 def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
@@ -34,10 +39,15 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
         if item["ticker"] not in tickers and item["class"] != "cash":
             tickers.append(item["ticker"])
 
-    frames = _fetch_candles(tickers, source)
+    names = {item["ticker"]: item["name"] for item in [*positions, *universe] if item.get("name")}
+    classes = {item["ticker"]: item["class"] for item in [*universe, *positions]}
+    equity_tickers = [t for t in tickers if classes.get(t) != "moeda"]
+
+    frames = _fetch_candles(tickers, source, classes)
+    intraday = _fetch_intraday(equity_tickers, source)
     etf_tickers = {item["ticker"] for item in universe if item["class"] == "etf"}
     funds = sources.fundamentals(
-        [t for t in tickers if not sources.is_crypto(t)], source, etf_tickers
+        [t for t in equity_tickers if not sources.is_crypto(t)], source, etf_tickers
     )
 
     market: dict[str, dict] = {}
@@ -48,15 +58,13 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
         price = float(close.iloc[-1])
         is_crypto = sources.is_crypto(t)
         market[t] = {
-            "price": round(price, 2),
+            "price": _price(price),
             "price_brl": price * meta["ptax"] if is_crypto else price,
             "day_change": round(float(close.iloc[-1] / close.iloc[-2] - 1) * 100, 2),
-            "spark": [round(float(v), 2) for v in close.tail(60)],
+            "spark": [_price(float(v)) for v in close.tail(60)],
         }
         returns[t] = close.pct_change()
 
-    names = {item["ticker"]: item.get("name", item["ticker"]) for item in [*universe, *positions]}
-    classes = {item["ticker"]: item["class"] for item in [*universe, *positions]}
     for t in tickers:
         market[t]["name"] = names.get(t, t)
         market[t]["class"] = classes.get(t, "acao")
@@ -102,9 +110,8 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
             "fundamental_analysis": analytics.fundamental_analysis(fund, meta["selic"]),
             "score": analytics.score(m, fund),
             "scenarios": analytics.horizon_cards(scen, m["price"]),
-            "candles": _candles(df.tail(300)),
-            "sma50": _sma(df["close"], 50),
-            "sma200": _sma(df["close"], 200),
+            "candles": _candles(df),
+            "candles_h": _candles_intraday(intraday[t]) if t in intraday else [],
         }
 
     scan = []
@@ -176,7 +183,7 @@ def build(source: str = "mock", positions: list[dict] | None = None) -> dict:
 def write(payload: dict) -> None:
     """Separa séries e candles: só a aba Ativos precisa deles, e são ~75% do peso."""
     WEB.mkdir(parents=True, exist_ok=True)
-    heavy = ("candles", "sma50", "sma200")
+    heavy = ("candles", "candles_h")
     assets = {
         t: {k: v for k, v in a.items() if k not in heavy}
         for t, a in payload["assets"].items()
@@ -206,11 +213,18 @@ def _logos() -> dict[str, str]:
 def _reason(ticker: str, source: str, klass: str) -> str:
     if sources.is_crypto(ticker):
         return "Cripto não tem fundamentos de empresa: análise por preço, tendência e cenários."
+    if klass == "moeda":
+        return "Câmbio não tem fundamentos de empresa: análise por preço, tendência e cenários."
     if klass == "etf":
         return "ETF não tem fundamentos de empresa: análise por preço, indexador e cenários."
     if source == "mock":
         return "Sem dados de fundamentos para este ticker no conjunto simulado."
     return "Fundamentos não retornados pelo provedor."
+
+
+def _price(value: float) -> float:
+    """Câmbio e cripto baratas precisam de mais casas que R$ 0,01."""
+    return round(value, 4 if abs(value) < 1 else 2)
 
 
 def _candles(df: pd.DataFrame) -> list[list]:
@@ -220,6 +234,8 @@ def _candles(df: pd.DataFrame) -> list[list]:
     ]
 
 
-def _sma(close: pd.Series, window: int) -> list:
-    values = close.tail(300).rolling(window).mean()
-    return [None if pd.isna(v) else round(float(v), 2) for v in values]
+def _candles_intraday(df: pd.DataFrame) -> list[list]:
+    return [
+        [d.strftime("%Y-%m-%d %H:%M"), r.open, r.high, r.low, r.close, round(float(r.volume), 0)]
+        for d, r in df.iterrows()
+    ]

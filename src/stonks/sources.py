@@ -84,6 +84,13 @@ MOCK_PARAMS = {
     "DOTUSDT": (3.90, 0.02, 0.70),
     "LTCUSDT": (78.40, 0.06, 0.60),
     "TRXUSDT": (0.28, 0.14, 0.58),
+    "USDBRL": (5.55, 0.02, 0.10),
+    "EURBRL": (6.06, 0.02, 0.09),
+    "GBPBRL": (7.26, 0.02, 0.09),
+    "JPYBRL": (0.0347, 0.02, 0.11),
+    "CHFBRL": (6.62, 0.02, 0.09),
+    "CADBRL": (3.89, 0.02, 0.10),
+    "AUDBRL": (3.67, 0.02, 0.11),
 }
 
 FUNDAMENTALS_MOCK = {
@@ -109,14 +116,18 @@ def _seed(ticker: str) -> int:
     return int(hashlib.sha256(ticker.encode()).hexdigest()[:8], 16)
 
 
-def _mock_candles(ticker: str, days: int) -> pd.DataFrame:
+def _mock_params(ticker: str) -> tuple[float, float, float]:
     if ticker in MOCK_PARAMS:
-        base, drift, vol = MOCK_PARAMS[ticker]
-    else:
-        spec = np.random.default_rng(_seed(ticker) + 1)
-        scale = (0.5, 6000.0) if is_crypto(ticker) else (4.0, 120.0)
-        base = round(float(np.exp(spec.uniform(np.log(scale[0]), np.log(scale[1])))), 2)
-        drift, vol = float(spec.uniform(-0.06, 0.30)), float(spec.uniform(0.20, 0.55))
+        return MOCK_PARAMS[ticker]
+    spec = np.random.default_rng(_seed(ticker) + 1)
+    scale = (0.5, 6000.0) if is_crypto(ticker) else (4.0, 120.0)
+    base = round(float(np.exp(spec.uniform(np.log(scale[0]), np.log(scale[1])))), 2)
+    drift, vol = float(spec.uniform(-0.06, 0.30)), float(spec.uniform(0.20, 0.55))
+    return base, drift, vol
+
+
+def _mock_candles(ticker: str, days: int, klass: str | None = None) -> pd.DataFrame:
+    base, drift, vol = _mock_params(ticker)
     rng = np.random.default_rng(_seed(ticker))
     n = days
     end = pd.Timestamp.today().normalize()
@@ -136,13 +147,51 @@ def _mock_candles(ticker: str, days: int) -> pd.DataFrame:
     low = np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.010, n)))
     volume = rng.lognormal(14, 0.4, n)
 
+    df = pd.DataFrame(
+        {"open": open_, "high": high, "low": low, "close": close, "volume": volume},
+        index=idx,
+    )
+    # Câmbio precisa de mais casas: JPY/BRL vale ~0,035 e 2 casas achatam a série.
+    return df.round(6) if klass == "moeda" else df.round(2)
+
+
+def _intraday_index(ticker: str, days: int) -> pd.DatetimeIndex:
+    """Sessões por hora: cripto 24 h; ações/ETFs no pregão da B3 (10h–17h)."""
+    end = pd.Timestamp.now().floor("h")
+    if is_crypto(ticker):
+        return pd.date_range(end=end, periods=days * 24, freq="h")
+    sessions = pd.bdate_range(end=end.normalize(), periods=days)
+    stamps = [s + pd.Timedelta(hours=h) for s in sessions for h in range(10, 18)]
+    return pd.DatetimeIndex([t for t in stamps if t <= end])
+
+
+def _mock_intraday(ticker: str, days: int) -> pd.DataFrame:
+    base, drift, vol = _mock_params(ticker)
+    rng = np.random.default_rng(_seed(ticker) + 7)
+    idx = _intraday_index(ticker, days)
+    n = len(idx)
+    steps = 24 * 365 if is_crypto(ticker) else 8 * 252
+    t = np.arange(n)
+    cycle = 0.10 * np.sin(2 * np.pi * t / steps + rng.uniform(0, 6)) / steps
+    logret = drift / steps + cycle + rng.normal(0, vol / np.sqrt(steps), n)
+    close = 100 * np.exp(np.cumsum(logret))
+    close *= base / close[-1]
+
+    gap = rng.normal(0, 0.001, n)
+    open_ = np.empty(n)
+    open_[0] = close[0] * (1 - gap[0])
+    open_[1:] = close[:-1] * (1 + gap[1:])
+    high = np.maximum(open_, close) * (1 + np.abs(rng.normal(0, 0.002, n)))
+    low = np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.002, n)))
+    volume = rng.lognormal(12, 0.4, n)
+
     return pd.DataFrame(
         {"open": open_, "high": high, "low": low, "close": close, "volume": volume},
         index=idx,
     ).round(2)
 
 
-def _live_candles(ticker: str) -> pd.DataFrame:
+def _live_candles(ticker: str, klass: str | None = None) -> pd.DataFrame:
     if is_crypto(ticker):
         resp = _get(f"{BINANCE}/api/v3/klines", {"symbol": ticker, "interval": "1d", "limit": 1000})
         rows = resp.json()
@@ -154,7 +203,7 @@ def _live_candles(ticker: str) -> pd.DataFrame:
         df = df[["open", "high", "low", "close", "volume"]].astype(float)
         return df.round(2)
 
-    symbol = f"{ticker}.SA"
+    symbol = f"{ticker}=X" if klass == "moeda" else f"{ticker}.SA"
     resp = _get(f"{YAHOO}/{symbol}", {"range": "3y", "interval": "1d", "events": "div,splits"})
     result = resp.json()["chart"]["result"][0]
     quote = result["indicators"]["quote"][0]
@@ -162,22 +211,67 @@ def _live_candles(ticker: str) -> pd.DataFrame:
     df = pd.DataFrame(
         {k: quote[k] for k in ("open", "high", "low", "close", "volume")}, index=idx
     ).dropna()
-    return df.astype(float).round(2)
+    df = df.astype(float)
+    return df.round(6) if klass == "moeda" else df.round(2)
 
 
-def candles(ticker: str, source: str, days: int = 760) -> pd.DataFrame:
+def candles(ticker: str, source: str, days: int = 760, klass: str | None = None) -> pd.DataFrame:
     if source == "mock":
-        return _mock_candles(ticker, days)
+        return _mock_candles(ticker, days, klass)
     cached = cache.read(f"candles_{ticker}", ttl=3600)
     if cached:
         df = pd.DataFrame(cached["rows"], index=pd.to_datetime(cached["index"]))
         return df
     try:
-        df = _live_candles(ticker)
+        df = _live_candles(ticker, klass)
     except Exception:
         # Não cacheia o fallback simulado: ele seria servido como real pela próxima hora.
-        return _mock_candles(ticker, days)
+        return _mock_candles(ticker, days, klass)
     cache.write(f"candles_{ticker}", {"index": [d.isoformat() for d in df.index], "rows": df.to_dict("records")})
+    return df
+
+
+def _live_intraday(ticker: str) -> pd.DataFrame:
+    if is_crypto(ticker):
+        # 720 velas de 1 h cobrem os últimos 30 dias.
+        resp = _get(f"{BINANCE}/api/v3/klines", {"symbol": ticker, "interval": "1h", "limit": 720})
+        rows = resp.json()
+        idx = pd.to_datetime([r[0] for r in rows], unit="ms")
+        df = pd.DataFrame(rows, index=idx, columns=[
+            "open_time", "open", "high", "low", "close", "volume",
+            "close_time", "qav", "trades", "tbb", "tbq", "ignore",
+        ])
+        df = df[["open", "high", "low", "close", "volume"]].astype(float)
+        return df.round(2)
+
+    symbol = f"{ticker}.SA"
+    resp = _get(f"{YAHOO}/{symbol}", {"range": "1mo", "interval": "60m", "events": "div,splits"})
+    result = resp.json()["chart"]["result"][0]
+    quote = result["indicators"]["quote"][0]
+    # Yahoo devolve UTC; converte para o horário de Brasília antes de exibir.
+    idx = (
+        pd.to_datetime(result["timestamp"], unit="s", utc=True)
+        .tz_convert("America/Sao_Paulo")
+        .tz_localize(None)
+    )
+    df = pd.DataFrame(
+        {k: quote[k] for k in ("open", "high", "low", "close", "volume")}, index=idx
+    ).dropna()
+    return df.astype(float).round(2)
+
+
+def intraday(ticker: str, source: str, days: int = 30) -> pd.DataFrame:
+    if source == "mock":
+        return _mock_intraday(ticker, days)
+    cached = cache.read(f"intraday_{ticker}", ttl=3600)
+    if cached:
+        df = pd.DataFrame(cached["rows"], index=pd.to_datetime(cached["index"]))
+        return df
+    try:
+        df = _live_intraday(ticker)
+    except Exception:
+        return _mock_intraday(ticker, days)
+    cache.write(f"intraday_{ticker}", {"index": [d.isoformat() for d in df.index], "rows": df.to_dict("records")})
     return df
 
 

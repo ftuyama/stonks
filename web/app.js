@@ -7,7 +7,7 @@ const nf = (v, d = 2) =>
   Number(v).toLocaleString("pt-BR", { minimumFractionDigits: d, maximumFractionDigits: d });
 const brl = (v) => "R$ " + nf(v);
 
-const CLASS_LABEL = { acao: "Ação", etf: "ETF", crypto: "Cripto", cash: "Caixa" };
+const CLASS_LABEL = { acao: "Ação", etf: "ETF", crypto: "Cripto", moeda: "Moeda", cash: "Caixa" };
 const FNG_LABEL = {
   "Extreme Fear": "medo extremo",
   Fear: "medo",
@@ -16,8 +16,9 @@ const FNG_LABEL = {
   "Extreme Greed": "ganância extrema",
 };
 const PALETTE = ["#7dd3fc", "#34d399", "#fbbf24", "#a78bfa", "#f87171", "#94a3b8"];
-// Janelas do gráfico de preço, em dias corridos a partir do último candle.
-const PERIOD_DAYS = { "1m": 30, "3m": 91, "6m": 182, "1y": 365, all: 0 };
+// Intervalos dos candles. 1H/4H vêm dos candles intradiários; 1D usa o diário
+// e 1W/1M agregam o diário no navegador.
+const INTERVALS = ["1h", "4h", "1d", "1w", "1m"];
 // Colunas de retorno do scanner.
 const SCAN_RETURNS = [
   ["day_change", "1D"],
@@ -39,7 +40,7 @@ const state = {
   sort: { key: "score", dir: -1 },
   filter: { q: "", klass: "all", above200: false, trend: "all", minScore: 0 },
   combo: { open: false, active: 0, query: "" },
-  period: "6m",
+  interval: "1d",
   horizon: 30,
   chartHeight: null,
   showAvgPrice: true,
@@ -84,7 +85,7 @@ function loadEcharts() {
 const signCls = (v) => (v > 0 ? "pos" : v < 0 ? "neg" : "dim");
 const withSign = (v, d = 2, suffix = "") => (v > 0 ? "+" : "") + nf(v, d) + suffix;
 const pct = (v, d = 2) => withSign(v, d, "%");
-const money = (v, cur) => (cur === "US$" ? "US$ " : "R$ ") + nf(v);
+const money = (v, cur) => (cur === "US$" ? "US$ " : "R$ ") + nf(v, Math.abs(v) < 1 ? 4 : 2);
 const cls = (k) => CLASS_LABEL[k] || k;
 const arrow = (v) => (v > 0 ? "▲" : v < 0 ? "▼" : "·");
 const signedBrl = (v, d = 2) =>
@@ -108,6 +109,8 @@ function hue(value) {
 const COIN_GLYPH = {
   BTC: "₿", ETH: "Ξ", BNB: "◆", USDT: "₮", USDC: "$", SOL: "◎",
   XRP: "✕", ADA: "₳", DOGE: "Ð", LTC: "Ł", TRX: "◈", BRL: "R$",
+  USDBRL: "$", EURBRL: "€", GBPBRL: "£", JPYBRL: "¥", CHFBRL: "₣",
+  CADBRL: "C$", AUDBRL: "A$",
 };
 
 function logo(ticker, d) {
@@ -119,11 +122,12 @@ function logo(ticker, d) {
 }
 
 function tickerCell(ticker, name, klass, d) {
+  const subtitle = name && name !== ticker ? `${name} · ${cls(klass)}` : cls(klass);
   return `<div class="ticker-cell">
     ${logo(ticker, d)}
     <div class="ticker-text">
       <span class="ticker">${ticker}</span>
-      <span class="asset-name">${name} · ${cls(klass)}</span>
+      <span class="asset-name">${subtitle}</span>
     </div>
   </div>`;
 }
@@ -505,7 +509,7 @@ function renderPortfolioDetail(d) {
 
 /* ---------- ativos ---------- */
 
-const ASSET_GROUPS = [["acao", "Ações"], ["etf", "ETFs"], ["crypto", "Cripto"]];
+const ASSET_GROUPS = [["acao", "Ações"], ["etf", "ETFs"], ["crypto", "Cripto"], ["moeda", "Moedas"]];
 
 function assetSearchGroups(d, query) {
   const q = query.trim().toLowerCase();
@@ -629,9 +633,11 @@ function renderChips(d) {
 
 function renderAssetHead(a) {
   const m = a.metrics;
-  const fx = a.currency === "US$"
-    ? `${brl(a.price_brl)} · US$ 1 = R$ ${nf(state.data.meta.ptax, 3)}`
-    : "B3 · negociação em reais";
+  const fx = a.class === "moeda"
+    ? "Câmbio · cotação em reais · Yahoo Finance"
+    : a.currency === "US$"
+      ? `${brl(a.price_brl)} · US$ 1 = R$ ${nf(state.data.meta.ptax, 3)}`
+      : "B3 · negociação em reais";
   const total = nf(a.score.total, 0);
   const showCode = a.name !== a.ticker;
   $("#asset-head").innerHTML = `
@@ -844,6 +850,7 @@ function loadChartPrefs() {
     const prefs = JSON.parse(localStorage.getItem(CHART_STORAGE) || "null");
     if (!prefs || typeof prefs !== "object") return;
     if (Number.isFinite(prefs.height)) state.chartHeight = Math.round(prefs.height);
+    if (INTERVALS.includes(prefs.interval)) state.interval = prefs.interval;
     if (typeof prefs.avgPrice === "boolean") state.showAvgPrice = prefs.avgPrice;
     if (prefs.indicators && typeof prefs.indicators === "object") {
       INDICATORS.forEach((ind) => {
@@ -859,6 +866,7 @@ function saveChartPrefs() {
   try {
     localStorage.setItem(CHART_STORAGE, JSON.stringify({
       height: state.chartHeight,
+      interval: state.interval,
       avgPrice: state.showAvgPrice,
       indicators: state.indicators,
     }));
@@ -990,6 +998,68 @@ function loadSeries() {
   return seriesLoading;
 }
 
+const pad2 = (n) => String(n).padStart(2, "0");
+
+function candleStamp(s) {
+  return new Date(s.length === 10 ? s + "T00:00:00" : s.replace(" ", "T")).getTime();
+}
+
+function candleLabel(s, interval) {
+  if (interval === "1h" || interval === "4h") {
+    return s.slice(8, 10) + "/" + s.slice(5, 7) + " " + s.slice(11, 16);
+  }
+  if (interval === "1m") return s.slice(0, 4) + "/" + s.slice(5, 7);
+  return s.slice(8, 10) + "/" + s.slice(5, 7);
+}
+
+function localStamp(ms, interval) {
+  const d = new Date(ms);
+  const day = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  return interval === "1h" || interval === "4h" ? `${day} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : day;
+}
+
+// Agrupa velas consecutivas com a mesma chave (semana, mês, bloco de 4 h) num candle só.
+function groupCandles(candles, keyOf) {
+  const out = [];
+  let cur = null;
+  let curKey = null;
+  for (const row of candles) {
+    const key = keyOf(row);
+    if (key !== curKey) {
+      if (cur) out.push(cur);
+      cur = row.slice();
+      curKey = key;
+    } else {
+      cur[2] = Math.max(cur[2], row[2]);
+      cur[3] = Math.min(cur[3], row[3]);
+      cur[4] = row[4];
+      cur[5] += row[5];
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function weekKey(row) {
+  const d = new Date(row[0] + "T00:00:00");
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return localStamp(d.getTime(), "1d");
+}
+
+function intervalCandles(a, interval) {
+  const intraday = a.candles_h;
+  if (interval === "1h" || interval === "4h") {
+    if (!intraday || !intraday.length) return a.candles;
+    if (interval === "1h") return intraday;
+    // B3 negocia 10h–17h; cripto segue o relógio cheio (blocos 0h, 4h, 8h...).
+    const firstHour = a.class === "crypto" ? 0 : 10;
+    return groupCandles(intraday, (r) => r[0].slice(0, 11) + Math.floor((Number(r[0].slice(11, 13)) - firstHour) / 4));
+  }
+  if (interval === "1w") return groupCandles(a.candles, weekKey);
+  if (interval === "1m") return groupCandles(a.candles, (r) => r[0].slice(0, 7));
+  return a.candles;
+}
+
 function renderAssetChart(a) {
   renderChartConfig();
   if (!window.echarts || !a.candles) {
@@ -1004,40 +1074,37 @@ function renderAssetChart(a) {
   renderIndicatorToggles();
 
   const ind = state.indicators;
-  const c = a.candles;
+  // 1H/4H dependem dos candles intradiários, que nem todo ativo tem. Sem eles,
+  // os botões ficam ocultos e o gráfico usa o diário.
+  const intradayAvailable = Array.isArray(a.candles_h) && a.candles_h.length > 0;
+  const interval =
+    !intradayAvailable && (state.interval === "1h" || state.interval === "4h") ? "1d" : state.interval;
+  const c = intervalCandles(a, interval);
   const closes = c.map((r) => r[4]);
   const dates = c.map((r) => r[0]);
   const ohlc = c.map((r) => [r[1], r[4], r[3], r[2]]);
   const last = c.length - 1;
   const lastClose = closes[last];
   const hs = state.data.horizons;
-  const base = new Date(dates[last] + "T00:00:00");
-  const future = hs.map((h) => {
-    const d = new Date(base);
-    d.setDate(d.getDate() + h);
-    return d.toISOString().slice(0, 10);
-  });
+  const sc = a.scenarios;
+  // Os cenários são medidos em dias: a projeção no gráfico só faz sentido no diário.
+  const dailyFan = interval === "1d";
+  const lastStamp = candleStamp(dates[last]);
+  const future = dailyFan ? hs.map((h) => localStamp(lastStamp + h * 86400000, "1d")) : [];
   // Espaço vazio depois do último dado para poder arrastar o gráfico adiante,
   // mesmo sem candles futuros (o dataZoom normal para no fim das categorias).
-  const blankCursor = new Date(future.length ? future[future.length - 1] + "T00:00:00" : base);
+  const stepMs = { "1h": 3600000, "4h": 14400000, "1d": 86400000, "1w": 604800000, "1m": 2592000000 }[interval];
+  const blankCount = { "1h": 240, "4h": 240, "1d": 260, "1w": 104, "1m": 36 }[interval];
+  const blankStart = lastStamp + (future.length ? hs[hs.length - 1] * 86400000 : 0);
   const blanks = [];
-  for (let i = 0; i < 260; i++) {
-    blankCursor.setDate(blankCursor.getDate() + 1);
-    blanks.push(blankCursor.toISOString().slice(0, 10));
-  }
+  for (let i = 1; i <= blankCount; i++) blanks.push(localStamp(blankStart + i * stepMs, interval));
   const x = [...dates, ...future, ...blanks];
-  const windowDays = PERIOD_DAYS[state.period] ?? 182;
-  let start = 0;
-  if (windowDays) {
-    const cutoff = new Date(dates[last] + "T00:00:00");
-    cutoff.setDate(cutoff.getDate() - windowDays);
-    const iso = cutoff.toISOString().slice(0, 10);
-    start = Math.max(0, dates.findIndex((d) => d >= iso));
-  }
+  // Janela inicial legível: ~180 velas; o resto fica acessível arrastando.
+  const visible = 180;
+  const start = Math.max(0, last + 1 - visible);
   const startPct = x.length > 1 ? (start / (x.length - 1)) * 100 : 0;
   const endPct = x.length > 1 ? ((last + future.length) / (x.length - 1)) * 100 : 100;
   const pad = new Array(last).fill(null);
-  const sc = a.scenarios;
   const p10 = [...pad, lastClose, ...hs.map((h) => sc[h].p10_price)];
   const band = [...pad, 0, ...hs.map((h) => sc[h].p90_price - sc[h].p10_price)];
   const p50 = [...pad, lastClose, ...hs.map((h) => sc[h].p50_price)];
@@ -1049,6 +1116,8 @@ function renderAssetChart(a) {
   const showAvgPrice = avgPrice != null && state.showAvgPrice;
   chartAvgPrice = showAvgPrice ? avgPrice : null;
 
+  const sma50 = ind.sma50 ? movingAverage(closes, 50) : null;
+  const sma200 = ind.sma200 ? movingAverage(closes, 200) : null;
   const ema21 = ind.ema21 ? exponentialAverage(closes, 21) : null;
   const bb = ind.bb ? bollingerBands(closes) : null;
   const macd = ind.macd ? macdSeries(closes) : null;
@@ -1134,13 +1203,13 @@ function renderAssetChart(a) {
 
   if (ind.sma50) {
     series.push({
-      name: "SMA50", type: "line", data: a.sma50, xAxisIndex: 0, yAxisIndex: 0,
+      name: "SMA50", type: "line", data: sma50, xAxisIndex: 0, yAxisIndex: 0,
       symbol: "none", smooth: false, lineStyle: { width: 1, color: "#7dd3fc", opacity: 0.75 }, silent: true,
     });
   }
   if (ind.sma200) {
     series.push({
-      name: "SMA200", type: "line", data: a.sma200, xAxisIndex: 0, yAxisIndex: 0,
+      name: "SMA200", type: "line", data: sma200, xAxisIndex: 0, yAxisIndex: 0,
       symbol: "none", smooth: false, lineStyle: { width: 1, color: "#a78bfa", opacity: 0.7 }, silent: true,
     });
   }
@@ -1167,33 +1236,36 @@ function renderAssetChart(a) {
     );
   }
 
-  series.push(
-    {
-      name: "P10", type: "line", data: p10, stack: "fan", xAxisIndex: 0, yAxisIndex: 0,
-      symbol: "none", lineStyle: { opacity: 0 }, silent: true,
-      markLine: {
-        silent: true, symbol: "none",
-        data: [{ xAxis: dates[last] }],
-        lineStyle: { color: "#2a313b", type: "dashed" },
-        label: { show: false },
+  if (dailyFan) {
+    series.push(
+      {
+        name: "P10", type: "line", data: p10, stack: "fan", xAxisIndex: 0, yAxisIndex: 0,
+        symbol: "none", lineStyle: { opacity: 0 }, silent: true,
+        markLine: {
+          silent: true, symbol: "none",
+          data: [{ xAxis: dates[last] }],
+          lineStyle: { color: "#2a313b", type: "dashed" },
+          label: { show: false },
+        },
       },
-    },
-    {
-      name: "P10–P90", type: "line", data: band, stack: "fan", xAxisIndex: 0, yAxisIndex: 0,
-      symbol: "none", lineStyle: { opacity: 0 },
-      areaStyle: { color: "rgba(125,211,252,.12)" }, silent: true,
-    },
-    {
-      id: "p50",
-      name: "P50", type: "line", data: p50, xAxisIndex: 0, yAxisIndex: 0,
-      symbol: "none", lineStyle: { width: 1, type: "dashed", color: "#7dd3fc", opacity: 0.8 }, silent: true,
-    },
-    {
-      type: "bar", data: c.map((r) => r[5]), xAxisIndex: 0, yAxisIndex: axisOf.volume,
-      barWidth: "55%", z: 1, silent: true,
-      itemStyle: { color: (p) => (c[p.dataIndex][4] >= c[p.dataIndex][1] ? "rgba(52,211,153,.28)" : "rgba(248,113,113,.28)") },
-    },
-  );
+      {
+        name: "P10–P90", type: "line", data: band, stack: "fan", xAxisIndex: 0, yAxisIndex: 0,
+        symbol: "none", lineStyle: { opacity: 0 },
+        areaStyle: { color: "rgba(125,211,252,.12)" }, silent: true,
+      },
+      {
+        id: "p50",
+        name: "P50", type: "line", data: p50, xAxisIndex: 0, yAxisIndex: 0,
+        symbol: "none", lineStyle: { width: 1, type: "dashed", color: "#7dd3fc", opacity: 0.8 }, silent: true,
+      },
+    );
+  }
+
+  series.push({
+    type: "bar", data: c.map((r) => r[5]), xAxisIndex: 0, yAxisIndex: axisOf.volume,
+    barWidth: "55%", z: 1, silent: true,
+    itemStyle: { color: (p) => (c[p.dataIndex][4] >= c[p.dataIndex][1] ? "rgba(52,211,153,.28)" : "rgba(248,113,113,.28)") },
+  });
 
   if (ind.macd) {
     const gi = gridOf.macd;
@@ -1274,8 +1346,8 @@ function renderAssetChart(a) {
         }
         const row = c[i];
         const extra = [];
-        if (ind.sma50 && a.sma50[i] != null) extra.push(`SMA50 ${money(a.sma50[i], a.currency)}`);
-        if (ind.sma200 && a.sma200[i] != null) extra.push(`SMA200 ${money(a.sma200[i], a.currency)}`);
+        if (ind.sma50 && sma50[i] != null) extra.push(`SMA50 ${money(sma50[i], a.currency)}`);
+        if (ind.sma200 && sma200[i] != null) extra.push(`SMA200 ${money(sma200[i], a.currency)}`);
         if (ind.ema21 && ema21[i] != null) extra.push(`EMA21 ${money(ema21[i], a.currency)}`);
         if (ind.bb && bb.mid[i] != null) extra.push(`BB ${money(bb.lower[i], a.currency)}–${money(bb.upper[i], a.currency)}`);
         if (ind.macd && macd.dif[i] != null) extra.push(`MACD ${nf(macd.dif[i], 3)} · sinal ${nf(macd.dea[i], 3)}`);
@@ -1290,7 +1362,7 @@ function renderAssetChart(a) {
     xAxis: panels.map((_, i) => ({
       type: "category", data: x, boundaryGap: true, gridIndex: i, ...axisCommon,
       axisLabel: i === lastGrid
-        ? { ...axisCommon.axisLabel, formatter: (v) => v.slice(8, 10) + "/" + v.slice(5, 7) }
+        ? { ...axisCommon.axisLabel, formatter: (v) => candleLabel(v, interval) }
         : { show: false },
       splitLine: { show: false },
     })),
@@ -1301,10 +1373,15 @@ function renderAssetChart(a) {
 
   bindPriceScale(el, startPct, endPct);
 
-  document.querySelectorAll("[data-period]").forEach((b) =>
-    b.classList.toggle("active", b.dataset.period === state.period));
+  document.querySelectorAll("[data-interval]").forEach((b) => {
+    const needsIntraday = b.dataset.interval === "1h" || b.dataset.interval === "4h";
+    b.hidden = needsIntraday && !intradayAvailable;
+    b.classList.toggle("active", b.dataset.interval === interval);
+  });
 
-  const symbol = (a.class === "crypto" ? "BINANCE:" : "BMFBOVESPA:") + a.ticker;
+  const symbol = a.class === "moeda"
+    ? "FX_IDC:" + a.ticker
+    : (a.class === "crypto" ? "BINANCE:" : "BMFBOVESPA:") + a.ticker;
   const tv = $("#tv-link");
   tv.href = "https://www.tradingview.com/chart/?symbol=" + encodeURIComponent(symbol);
   tv.title = `Abrir ${a.ticker} no TradingView`;
@@ -1501,13 +1578,15 @@ function renderAsset(d) {
   renderAssetHead(a);
   renderAssetChart(a);
   renderAssetCards(a);
+  const wanted = assetHref(state.asset);
+  if (location.hash !== wanted) history.replaceState(null, "", wanted);
 }
 
 /* ---------- scanner ---------- */
 
 function renderScannerToolbar(d) {
   const { klass, trend, minScore } = state.filter;
-  const classOpts = [["all", "Todos"], ["acao", "Ações"], ["etf", "ETFs"], ["crypto", "Cripto"]];
+  const classOpts = [["all", "Todos"], ["acao", "Ações"], ["etf", "ETFs"], ["crypto", "Cripto"], ["moeda", "Moedas"]];
   const trendOpts = [["all", "Todas"], ["Alta", "Alta"], ["Lateral", "Lateral"], ["Baixa", "Baixa"]];
   const scoreOpts = [[0, "Todos"], [70, "≥ 70"], [55, "≥ 55"], [40, "≥ 40"]];
   $("#scanner-toolbar").innerHTML = `
@@ -2063,6 +2142,34 @@ function updateDataCell(target) {
 
 /* ---------- navegação ---------- */
 
+function assetHref(ticker) {
+  return "#ativos/" + encodeURIComponent(ticker);
+}
+
+function parseRoute() {
+  const [view, rawAsset] = location.hash.replace(/^#/, "").split("/");
+  let asset = null;
+  if (rawAsset) {
+    try {
+      asset = decodeURIComponent(rawAsset);
+    } catch {
+      asset = null;
+    }
+  }
+  return { view: VIEWS.includes(view) ? view : "home", asset };
+}
+
+function openInNewTab(ticker) {
+  window.open(assetHref(ticker), "_blank", "noopener");
+}
+
+function openNewTabIfModified(ev, ticker) {
+  if (!ev.metaKey && !ev.ctrlKey) return false;
+  ev.preventDefault();
+  openInNewTab(ticker);
+  return true;
+}
+
 function setView(view) {
   state.view = view;
   if (view !== "ativos" && document.body.classList.contains("chart-expanded")) toggleChartExpand(false);
@@ -2076,7 +2183,7 @@ function setView(view) {
   if (view === "home") document.querySelector(".tabs button").tabIndex = 0;
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
   if (!renderedViews.has(view)) renderView(view);
-  const wanted = view === "home" ? "" : "#" + view;
+  const wanted = view === "home" ? "" : view === "ativos" ? assetHref(state.asset) : "#" + view;
   if (location.hash !== wanted) {
     const url = view === "home" ? location.pathname + location.search : wanted;
     history.replaceState(null, "", url);
@@ -2109,7 +2216,10 @@ function bindEvents() {
     if (!ev.target.closest(".chart-config-wrap")) closeChartConfig();
 
     const comboOpt = ev.target.closest("[data-combo-option]");
-    if (comboOpt) return chooseCombo(comboOpt.dataset.comboOption);
+    if (comboOpt) {
+      if (openNewTabIfModified(ev, comboOpt.dataset.comboOption)) return;
+      return chooseCombo(comboOpt.dataset.comboOption);
+    }
 
     const brand = ev.target.closest(".brand");
     if (brand) {
@@ -2122,12 +2232,16 @@ function bindEvents() {
 
     const chip = ev.target.closest("[data-chip]");
     if (chip) {
+      if (openNewTabIfModified(ev, chip.dataset.chip)) return;
       state.asset = chip.dataset.chip;
       return renderAsset(state.data);
     }
 
     const assetRow = ev.target.closest("[data-asset]");
-    if (assetRow) return openAsset(assetRow.dataset.asset);
+    if (assetRow) {
+      if (openNewTabIfModified(ev, assetRow.dataset.asset)) return;
+      return openAsset(assetRow.dataset.asset);
+    }
 
     const sort = ev.target.closest("[data-sort]");
     if (sort) {
@@ -2155,9 +2269,10 @@ function bindEvents() {
       return renderBreakdownChart(state.data);
     }
 
-    const period = ev.target.closest("[data-period]");
-    if (period) {
-      state.period = period.dataset.period;
+    const intervalBtn = ev.target.closest("[data-interval]");
+    if (intervalBtn) {
+      state.interval = intervalBtn.dataset.interval;
+      saveChartPrefs();
       return renderAssetChart(state.data.assets[state.asset]);
     }
 
@@ -2187,6 +2302,15 @@ function bindEvents() {
     if (!Number.isFinite(y) || Math.abs(offset - y) > 8) return;
     ev.preventDefault();
     setAvgPriceVisible(false);
+  });
+
+  // No macOS, Ctrl+clique abre o menu de contexto em vez de disparar click.
+  document.addEventListener("contextmenu", (ev) => {
+    if (!ev.ctrlKey) return;
+    const target = ev.target.closest("[data-asset], [data-chip], [data-combo-option]");
+    if (!target) return;
+    ev.preventDefault();
+    openInNewTab(target.dataset.asset || target.dataset.chip || target.dataset.comboOption);
   });
 
   document.addEventListener("focusin", (ev) => {
@@ -2260,8 +2384,13 @@ function bindEvents() {
   document.addEventListener("pointercancel", endChartDrag);
 
   window.addEventListener("hashchange", () => {
-    const view = location.hash.replace("#", "") || "home";
-    if (VIEWS.includes(view) && (view !== state.view || view === "home")) setView(view);
+    const { view, asset } = parseRoute();
+    if (asset && state.data.assets[asset]) state.asset = asset;
+    if (view === "ativos" && asset) {
+      if (state.view === "ativos") return renderAsset(state.data);
+      renderedViews.delete("ativos");
+    }
+    if (view !== state.view || view === "home" || asset) setView(view);
   });
 
   document.addEventListener("keydown", (ev) => {
@@ -2358,8 +2487,9 @@ async function init() {
     renderMeta(state.data);
     bindEvents();
 
-    const hash = location.hash.replace("#", "");
-    setView(VIEWS.includes(hash) ? hash : "home");
+    const { view, asset } = parseRoute();
+    if (asset && state.data.assets[asset]) state.asset = asset;
+    setView(view);
     document.body.classList.add("ready");
     // A carteira salva no navegador pode exigir um recálculo no servidor: não
     // bloqueia a primeira pintura, atualiza o painel quando terminar.
