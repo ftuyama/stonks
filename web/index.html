@@ -18,7 +18,41 @@
       document.querySelector('meta[name="theme-color"]').setAttribute("content", colors[theme]);
     })();
   </script>
-  <title>Stonks</title>
+  <title>Stonks — painel de carteira B3 e cripto</title>
+  <meta name="description" content="Stonks é um painel de carteira de ações da B3 e cripto: saldo, alocação, comparação com benchmarks e o porquê de cada ativo. Dados gerados por Python, front estático no GitHub Pages.">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <link rel="canonical" href="https://ftuyama.github.io/stonks/">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Stonks">
+  <meta property="og:title" content="Stonks — painel de carteira B3 e cripto">
+  <meta property="og:description" content="Saldo, alocação, benchmarks e o porquê de cada ativo da sua carteira de ações da B3 e cripto.">
+  <meta property="og:url" content="https://ftuyama.github.io/stonks/">
+  <meta property="og:locale" content="pt_BR">
+
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Stonks — painel de carteira B3 e cripto">
+  <meta name="twitter:description" content="Saldo, alocação, benchmarks e o porquê de cada ativo da sua carteira de ações da B3 e cripto.">
+
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "Stonks",
+      "url": "https://ftuyama.github.io/stonks/",
+      "description": "Painel de carteira de ações da B3 e cripto com saldo, alocação e comparação com benchmarks.",
+      "applicationCategory": "FinanceApplication",
+      "inLanguage": "pt-BR",
+      "author": {
+        "@type": "Person",
+        "name": "Felipe Tuyama",
+        "url": "https://ftuyama.github.io/"
+      },
+      "codeRepository": "https://github.com/ftuyama/stonks"
+    }
+  </script>
+
   <link rel="stylesheet" href="theme.css">
   <script src="app.js" defer></script>
 </head>
@@ -556,6 +590,7 @@
 
     <footer>
       <span id="generated"></span>
+      <a class="footer-credit" href="https://ftuyama.github.io/">Felipe Tuyama</a>
     </footer>
   </div>
 </body>

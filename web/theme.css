@@ -2147,6 +2147,14 @@ footer {
   flex-wrap: wrap;
 }
 
+.footer-credit {
+  color: var(--faint);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.footer-credit:hover,
+.footer-credit:focus-visible { color: var(--text, var(--ink, currentColor)); }
+
 /* ---------- responsivo ---------- */
 
 /* Abaixo de ~1000px as colunas secundárias saem para o nome do ativo caber em uma linha. */
