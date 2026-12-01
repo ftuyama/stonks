@@ -31,6 +31,24 @@ BCB (PTAX) e alternative.me (Fear & Greed) — todas sem chave. A primeira execu
 leva ~90 s; depois o cache de 1 h em `data/cache/` acelera. Se um provedor falhar, o ativo
 aparece marcado como **simulado** e a posição correspondente fica fora do P&L.
 
+## App do macOS
+
+```bash
+./tools/macos/make-app.sh    # gera ~/Applications/Stonks.app
+open ~/Applications/Stonks.app
+```
+
+O app não tem janela: ao abrir, ele sobe o `stonks serve` como processo filho, abre o
+painel no navegador e fica no Dock como ponto de retorno (clicar no ícone reabre o painel).
+Um servidor que já esteja na 8787 é adotado em vez de duplicado; se a porta estiver ocupada
+por outro programa, aparece um alerta e nada é encerrado. Sair do app (`⌘Q`, "Sair do
+Stonks") encerra o servidor junto — é o mesmo gesto de fechar o Stonks.
+
+O app aponta para este repositório em vez de empacotar o Python, então `git pull` já
+atualiza o painel. Rode o script de novo só se `tools/macos/main.swift` mudar. Logs em
+`~/Library/Logs/stonks.log` (rotaciona em 1 MB); arraste o app para o Dock para deixá-lo
+à mão.
+
 ## Site público
 
 https://ftuyama.github.io/stonks/ é publicado pelo GitHub Pages via
@@ -162,6 +180,7 @@ src/stonks/
   build.py       # monta web/data.json e web/series/
   cli.py         # build | serve
 tests/           # pytest dos cálculos e do contrato do payload
+tools/macos/     # main.swift + make-app.sh do Stonks.app (ícone no Dock)
 web/
   index.html, theme.css, app.js, vendor/echarts.min.js
 data/

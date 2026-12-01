@@ -6,6 +6,9 @@ const esc = (v) =>
 const nf = (v, d = 2) =>
   Number(v).toLocaleString("pt-BR", { minimumFractionDigits: d, maximumFractionDigits: d });
 const brl = (v) => "R$ " + nf(v);
+// Eixo e crosshair: no máximo 2 casas (4 abaixo de 0,10) e sem zeros à direita.
+const axisNum = (v) =>
+  Number(v).toLocaleString("pt-BR", { maximumFractionDigits: Math.abs(v) >= 1000 ? 0 : Math.abs(v) >= 0.1 ? 2 : 4 });
 
 const CLASS_LABEL = { acao: "Ação", etf: "ETF", crypto: "Cripto", moeda: "Moeda", cash: "Caixa" };
 const FNG_LABEL = {
@@ -15,7 +18,6 @@ const FNG_LABEL = {
   Greed: "ganância",
   "Extreme Greed": "ganância extrema",
 };
-const PALETTE = ["#7dd3fc", "#34d399", "#fbbf24", "#a78bfa", "#f87171", "#94a3b8"];
 // Intervalos dos candles. 1H/4H vêm dos candles intradiários; 1D usa o diário
 // e 1W/1M agregam o diário no navegador.
 const INTERVALS = ["1h", "4h", "1d", "1w", "1m"];
@@ -32,6 +34,85 @@ const POS_STORAGE = "stonks.portfolio.v1";
 const PROFILE_STORAGE = "stonks.profile.v1";
 const LLM_STORAGE = "stonks.llm.v1";
 const PROFILES = [["conservador", "Conservador"], ["moderado", "Moderado"], ["agressivo", "Agressivo"]];
+const THEME_STORAGE = "stonks.theme.v1";
+// O padrão é o escuro atual; os demais temas vivem em [data-theme] no theme.css.
+const THEMES = [
+  { key: "dark", label: "Escuro", meta: "#08090c", swatch: "#7dd3fc" },
+  { key: "light", label: "Claro", meta: "#f5f6f8", swatch: "#f1f3f6" },
+  { key: "matrix", label: "Matrix", meta: "#000000", swatch: "#00ff9c" },
+  { key: "claude", label: "Claude", meta: "#1f1e1d", swatch: "#d97757" },
+  { key: "tokyo", label: "Tokyo Night", meta: "#1a1b26", swatch: "#7aa2f7" },
+];
+
+/* ---------- tema ---------- */
+
+/* Cores dos gráficos saem dos tokens do tema; trocar de tema redesenha os gráficos. */
+function cssVar(name, fallback = "") {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return value || fallback;
+}
+
+function chartColors() {
+  return {
+    text: cssVar("--text", "#eef1f6"),
+    muted: cssVar("--muted", "#9aa4b5"),
+    faint: cssVar("--faint", "#6b7484"),
+    accent: cssVar("--accent", "#7dd3fc"),
+    accentRgb: cssVar("--accent-rgb", "125, 211, 252"),
+    pos: cssVar("--pos", "#34d399"),
+    neg: cssVar("--neg", "#f87171"),
+    posRgb: cssVar("--pos-rgb", "52, 211, 153"),
+    negRgb: cssVar("--neg-rgb", "248, 113, 113"),
+    warn: cssVar("--warn", "#fbbf24"),
+    violet: cssVar("--violet", "#a78bfa"),
+    tint: cssVar("--tint", "255, 255, 255"),
+    surface: cssVar("--surface", "#0f1218"),
+    surface3: cssVar("--surface-3", "#1a202b"),
+    tooltip: cssVar("--tooltip-bg", "rgba(20, 25, 34, 0.97)"),
+    border: cssVar("--line-strong", "rgba(255, 255, 255, 0.13)"),
+    // Indicadores técnicos têm tons próprios no tema claro.
+    ind: (key) => cssVar(`--ind-${key}`),
+  };
+}
+
+/* Cor do indicador: o tema pode sobrescrever e, sem override, vale a cor de fábrica. */
+const indColor = (key, fallback) => cssVar(`--ind-${key}`, fallback);
+
+const chartPalette = () => {
+  const c = chartColors();
+  return [c.accent, c.pos, c.warn, c.violet, c.neg, c.muted];
+};
+
+function localTheme() {
+  try {
+    const value = localStorage.getItem(THEME_STORAGE);
+    return THEMES.some((t) => t.key === value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalTheme(theme) {
+  try {
+    localStorage.setItem(THEME_STORAGE, theme);
+  } catch {
+    /* sem localStorage o tema vale só para esta sessão */
+  }
+}
+
+function currentTheme() {
+  const key = document.documentElement.dataset.theme;
+  return THEMES.some((t) => t.key === key) ? key : "dark";
+}
+
+/* `rerender` fica falso no boot: o tema já veio do script inline do index.html. */
+function applyTheme(theme, rerender = true) {
+  const entry = THEMES.find((t) => t.key === theme) || THEMES[0];
+  document.documentElement.dataset.theme = entry.key;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", entry.meta);
+  if (rerender && state.data) renderView(state.view);
+}
 const ACTION_META = {
   comprar: { label: "Comprar", cls: "pos" },
   manter: { label: "Manter", cls: "neutral" },
@@ -67,6 +148,8 @@ const state = {
   horizon: 30,
   chartHeight: null,
   showAvgPrice: true,
+  showLegend: false,
+  indicatorsOpen: true,
   indicators: {
     sma20: false, sma50: true, sma200: true,
     ema9: false, ema21: true, ema50: false, ema200: false,
@@ -102,6 +185,13 @@ const state = {
 
 let chartInstance = null;
 let chartAvgPrice = null;
+// Chave do enquadramento atual (ticker + intervalo) e memória do zoom por chave,
+// para trocar indicador/altura sem voltar o gráfico para a janela inicial.
+let chartZoomKey = null;
+const chartZoomMemory = new Map();
+// Régua do Shift + arrastar: o controller evita empilhar listeners a cada render.
+let chartMeasureAbort = null;
+let chartClearMeasure = null;
 let breakdownChart = null;
 let historyChart = null;
 let binanceChart = null;
@@ -143,7 +233,7 @@ const brlArrow = (v, d = 2) =>
 const tip = (text) => `<span class="q" data-tip="${text}" tabindex="0">?</span>`;
 const statTile = (label, value, klass = "", help = "") =>
   `<div class="stat"><div class="label">${label}${help ? tip(help) : ""}</div><b class="${klass}">${value}</b></div>`;
-const ringColor = (v) => (v >= 70 ? "#34d399" : v < 40 ? "#f87171" : "#7dd3fc");
+const ringColor = (v) => (v >= 70 ? cssVar("--pos") : v < 40 ? cssVar("--neg") : cssVar("--accent"));
 const scoreBand = (v) => (v >= 70 ? "high" : v >= 45 ? "mid" : "low");
 
 function hue(value) {
@@ -167,14 +257,13 @@ function logo(ticker, d) {
   return `<span class="logo mono" style="--h:${hue(ticker)}">${glyph || letters}</span>`;
 }
 
-function tickerCell(ticker, name, klass, d, synthetic = false) {
+function tickerCell(ticker, name, klass, d) {
   const subtitle = name && name !== ticker ? `${name} · ${cls(klass)}` : cls(klass);
   return `<div class="ticker-cell">
     ${logo(ticker, d)}
     <div class="ticker-text">
       <span class="ticker-line">
         <span class="ticker">${ticker}</span>
-        ${synthetic ? `<span class="tag sim" title="Sem cotação ao vivo: série simulada.">simulado</span>` : ""}
       </span>
       <span class="asset-name">${subtitle}</span>
     </div>
@@ -198,10 +287,11 @@ function drawSpark(canvas, values, w = 84, h = 26) {
   const x = (i) => (i / (values.length - 1)) * (w - 2) + 1;
   const y = (v) => h - 3 - ((v - min) / span) * (h - 6);
   const up = values[values.length - 1] >= values[0];
+  const tc = chartColors();
 
   ctx.beginPath();
   values.forEach((v, i) => (i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v))));
-  ctx.strokeStyle = up ? "#34d399" : "#f87171";
+  ctx.strokeStyle = up ? tc.pos : tc.neg;
   ctx.lineWidth = 1.3;
   ctx.stroke();
 
@@ -209,7 +299,7 @@ function drawSpark(canvas, values, w = 84, h = 26) {
   ctx.lineTo(x(0), h);
   ctx.closePath();
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, up ? "rgba(52,211,153,.20)" : "rgba(248,113,113,.20)");
+  grad.addColorStop(0, up ? `rgba(${tc.posRgb},.20)` : `rgba(${tc.negRgb},.20)`);
   grad.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = grad;
   ctx.fill();
@@ -226,8 +316,9 @@ function table(head, rows) {
 
 function renderMeta(d) {
   const badge = $("#source-badge");
-  badge.textContent = d.source === "mock" ? "simulado" : "ao vivo";
-  badge.className = "badge" + (d.source === "mock" ? "" : " live");
+  badge.hidden = d.source !== "live";
+  badge.textContent = "ao vivo";
+  badge.className = "badge live";
 
   const ts = new Date(d.generated_at);
   const when = ts.toLocaleString("pt-BR", {
@@ -275,6 +366,7 @@ function renderHome(d) {
   const alloc = (p.allocation || []).slice(0, 3);
   const holdings = [...(p.positions || [])].sort((a, b) => b.value_brl - a.value_brl).slice(0, 3);
   const risk = (v, digits) => (v == null ? "—" : nf(v, digits) + "%");
+  const palette = chartPalette();
 
   preview.innerHTML = `
     <div class="pv-head">
@@ -287,10 +379,10 @@ function renderHome(d) {
     <div class="pv-alloc">
       <div class="pv-alloc-head"><span>Alocação</span><span>por classe</span></div>
       <div class="pv-stack">${alloc.map((a, i) => `
-        <i style="width:${Math.max(2, a.weight)}%;background:${PALETTE[i % PALETTE.length]}"></i>
+        <i style="width:${Math.max(2, a.weight)}%;background:${palette[i % palette.length]}"></i>
       `).join("")}</div>
       <div class="pv-legend">${alloc.map((a, i) => `
-        <span><i style="background:${PALETTE[i % PALETTE.length]}"></i>${esc(a.label)} <b>${nf(a.weight, 1)}%</b></span>
+        <span><i style="background:${palette[i % palette.length]}"></i>${esc(a.label)} <b>${nf(a.weight, 1)}%</b></span>
       `).join("")}</div>
     </div>
     <div class="pv-divider"></div>
@@ -381,40 +473,12 @@ function renderPositions(d) {
         <div class="panel-title"><h2>Posições</h2></div>
         ${table(head, [rows])}
       </div>
-      <aside class="positions-comp">
-        <div class="panel-title">
-          <h2>Composição ${tip("Peso de cada classe ou de cada posição no patrimônio. O toggle não altera a tabela de posições.")}</h2>
-          <div class="seg">
-            <button class="${state.breakdown === "detalhe" ? "" : "active"}" data-breakdown="classe" title="Por classe" aria-label="Por classe">
-              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                <circle cx="8" cy="8" r="6"/>
-                <path d="M8 2v6h6"/>
-              </svg>
-            </button>
-            <button class="${state.breakdown === "detalhe" ? "active" : ""}" data-breakdown="detalhe" title="Por entrada" aria-label="Por entrada">
-              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                <path d="M6.5 4h7.5M6.5 8h7.5M6.5 12h7.5"/>
-                <circle cx="3" cy="4" r="0.9" fill="currentColor" stroke="none"/>
-                <circle cx="3" cy="8" r="0.9" fill="currentColor" stroke="none"/>
-                <circle cx="3" cy="12" r="0.9" fill="currentColor" stroke="none"/>
-              </svg>
-            </button>
-          </div>
-        </div>
-        <div class="donut-wrap">
-          <div id="breakdown-chart" class="breakdown-chart"></div>
-          <div class="donut-center"><span>Total</span><b>${brl(d.portfolio.totals.value_brl)}</b></div>
-        </div>
-        <div id="breakdown-legend" class="breakdown-legend"></div>
-      </aside>
     </div>`;
 
   d.portfolio.positions.forEach((p) => {
     const canvas = document.querySelector(`[data-spark="${p.ticker}"]`);
     if (canvas) drawSpark(canvas, p.spark);
   });
-
-  renderBreakdownChart(d);
 }
 
 /* ---------- histórico do patrimônio ---------- */
@@ -460,6 +524,7 @@ function renderPortfolioHistory() {
   el.innerHTML = `${title}<div id="history-chart" class="history-chart"></div>`;
 
   const draw = () => {
+    const tc = chartColors();
     historyChart?.dispose();
     historyChart = echarts.init($("#history-chart"));
     historyChart.setOption({
@@ -468,10 +533,10 @@ function renderPortfolioHistory() {
       grid: { left: 8, right: 12, top: 12, bottom: 8, containLabel: true },
       tooltip: {
         trigger: "axis",
-        backgroundColor: "rgba(20,25,34,.97)",
-        borderColor: "rgba(255,255,255,.13)",
+        backgroundColor: tc.tooltip,
+        borderColor: tc.border,
         padding: [8, 11],
-        textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "inherit" },
+        textStyle: { color: tc.text, fontSize: 11.5, fontFamily: "inherit" },
         formatter: (points) => {
           const p = points[0];
           const day = series[p.dataIndex].date.split("-").reverse().join("/");
@@ -482,16 +547,16 @@ function renderPortfolioHistory() {
         type: "category",
         boundaryGap: false,
         data: series.map((p) => p.date.slice(8, 10) + "/" + p.date.slice(5, 7)),
-        axisLine: { lineStyle: { color: "rgba(255,255,255,.12)" } },
+        axisLine: { lineStyle: { color: `rgba(${tc.tint},.12)` } },
         axisTick: { show: false },
-        axisLabel: { color: "#93a0b4", fontSize: 10.5 },
+        axisLabel: { color: tc.muted, fontSize: 10.5 },
       },
       yAxis: {
         type: "value",
         scale: true,
-        splitLine: { lineStyle: { color: "rgba(255,255,255,.06)" } },
+        splitLine: { lineStyle: { color: `rgba(${tc.tint},.06)` } },
         axisLabel: {
-          color: "#93a0b4",
+          color: tc.muted,
           fontSize: 10.5,
           formatter: (v) => (v >= 1000 ? "R$ " + nf(v / 1000, 0) + "k" : "R$ " + nf(v, 0)),
         },
@@ -501,11 +566,11 @@ function renderPortfolioHistory() {
         data: series.map((p) => p.value),
         smooth: true,
         symbol: "none",
-        lineStyle: { color: "#7dd3fc", width: 2 },
+        lineStyle: { color: tc.accent, width: 2 },
         areaStyle: {
           color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: "rgba(125,211,252,.22)" },
-            { offset: 1, color: "rgba(125,211,252,0)" },
+            { offset: 0, color: `rgba(${tc.accentRgb},.22)` },
+            { offset: 1, color: `rgba(${tc.accentRgb},0)` },
           ]),
         },
       }],
@@ -580,8 +645,12 @@ function renderBreakdownChart(d) {
   const detail = state.breakdown === "detalhe";
   const items = detail
     ? d.portfolio.positions.map((p) => ({ label: p.ticker, name: p.name, value: p.value_brl, weight: p.weight }))
-    : d.portfolio.breakdown.map((b) => ({ label: b.label, name: b.label, value: b.value, weight: b.weight }));
+    : d.portfolio.breakdown.map((b) => ({ label: b.label, name: b.label, cls: b.class, value: b.value, weight: b.weight }));
 
+  const tc = chartColors();
+  const palette = chartPalette();
+  const colorOf = (it, i) =>
+    (!detail && it.cls && cssVar(`--class-${it.cls}`)) || palette[i % palette.length];
   breakdownChart?.dispose();
   breakdownChart = echarts.init($("#breakdown-chart"));
 
@@ -590,10 +659,10 @@ function renderBreakdownChart(d) {
     backgroundColor: "transparent",
     tooltip: {
       trigger: "item",
-      backgroundColor: "rgba(20,25,34,.97)",
-      borderColor: "rgba(255,255,255,.13)",
+      backgroundColor: tc.tooltip,
+      borderColor: tc.border,
       padding: [8, 11],
-      textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "inherit" },
+      textStyle: { color: tc.text, fontSize: 11.5, fontFamily: "inherit" },
       formatter: (p) => `<b>${p.name}</b><br/>${brl(p.value)} · ${nf(p.percent, 1)}%`,
     },
     series: [{
@@ -601,20 +670,20 @@ function renderBreakdownChart(d) {
       radius: ["56%", "88%"],
       center: ["50%", "50%"],
       startAngle: 90,
-      itemStyle: { borderColor: "#0f1218", borderWidth: 2 },
+      itemStyle: { borderColor: tc.surface, borderWidth: 2 },
       label: { show: false },
       emphasis: { scaleSize: 5 },
       data: items.map((it, i) => ({
         name: it.label,
         value: it.value,
-        itemStyle: { color: PALETTE[i % PALETTE.length] },
+        itemStyle: { color: colorOf(it, i) },
       })),
     }],
   });
 
   $("#breakdown-legend").innerHTML = items.map((it, i) => `
     <span class="legend-item">
-      <i style="background:${PALETTE[i % PALETTE.length]}"></i>${it.label}
+      <i style="background:${colorOf(it, i)}"></i>${it.label}
       <span class="faint">${nf(it.weight, 1)}%</span>
     </span>`).join("");
 
@@ -628,27 +697,59 @@ function renderBreakdownChart(d) {
 function renderPortfolioDetail(d) {
   const r = d.portfolio.risk;
   const e = d.portfolio.exposure;
-  const t = d.portfolio.totals;
-  const cash = Math.max(0, 100 - t.invested_weight);
   const hhi = r.hhi ?? 0;
   const top = d.portfolio.positions[0];
 
   $("#portfolio-detail").innerHTML = `
     <div class="panel-title">
       <h2>Diversificação</h2>
-      <span class="hint">concentração e exposição com os pesos atuais ${tip("Calculado sobre as posições da carteira. Não inclui a aba Binance.")}</span>
+      <span class="hint">composição, concentração e exposição com os pesos atuais ${tip("Calculado sobre as posições da carteira. Não inclui a aba Binance.")}</span>
     </div>
-    <div class="risk-grid">
-      <div class="risk-stat">
-        <span>Concentração ${tip("Índice HHI (Herfindahl-Hirschman): soma dos quadrados dos pesos. Quanto mais perto de 1, mais concentrada a carteira.")}</span>
-        <b>${nf(hhi, 3)}</b>
-        <small>${r.concentration || "—"}</small>
-        <div class="hhi-scale"><i style="left:${Math.min(hhi * 100, 100)}%"></i></div>
+    <div class="diversify-body">
+      <div class="risk-grid">
+        <div class="risk-stat">
+          <span>Concentração ${tip("Índice HHI (Herfindahl-Hirschman): soma dos quadrados dos pesos. Quanto mais perto de 1, mais concentrada a carteira.")}</span>
+          <b>${nf(hhi, 3)}</b>
+          <small>${r.concentration || "—"}</small>
+          <div class="hhi-scale"><i style="left:${Math.min(hhi * 100, 100)}%"></i></div>
+        </div>
+        <div class="risk-stat"><span>Maior posição</span><b>${top ? `${top.ticker} · ${nf(top.weight, 1)}%` : "—"}</b><small>${top ? top.name : "sem posições"}</small></div>
+        <div class="risk-stat"><span>Ativos em dólar</span><b>${nf(e.usd_linked, 1)}%</b><small>cripto e exposição internacional</small></div>
+        <div class="risk-stat">
+          <span>Ativos efetivos ${tip("Inverso do HHI: quantas posições de peso igual teriam a mesma dispersão da carteira. Quanto mais perto do número de posições, mais diversificada.")}</span>
+          <b>${hhi ? nf(1 / hhi, 1) : "—"}</b>
+          <small>${d.portfolio.positions.length} posições na carteira</small>
+        </div>
       </div>
-      <div class="risk-stat"><span>Maior posição</span><b>${top ? `${top.ticker} · ${nf(top.weight, 1)}%` : "—"}</b><small>${top ? top.name : "sem posições"}</small></div>
-      <div class="risk-stat"><span>Ativos em dólar</span><b>${nf(e.usd_linked, 1)}%</b><small>cripto e exposição internacional</small></div>
-      <div class="risk-stat"><span>Caixa</span><b>${nf(cash, 1)}%</b><small>fora do mercado</small></div>
+      <div class="diversify-comp">
+        <div class="comp-head">
+          <span class="comp-label">Composição ${tip("Peso de cada classe ou de cada posição no patrimônio.")}</span>
+          <div class="seg">
+            <button class="${state.breakdown === "detalhe" ? "" : "active"}" data-breakdown="classe" title="Por classe" aria-label="Por classe">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                <circle cx="8" cy="8" r="6"/>
+                <path d="M8 2v6h6"/>
+              </svg>
+            </button>
+            <button class="${state.breakdown === "detalhe" ? "active" : ""}" data-breakdown="detalhe" title="Por entrada" aria-label="Por entrada">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                <path d="M6.5 4h7.5M6.5 8h7.5M6.5 12h7.5"/>
+                <circle cx="3" cy="4" r="0.9" fill="currentColor" stroke="none"/>
+                <circle cx="3" cy="8" r="0.9" fill="currentColor" stroke="none"/>
+                <circle cx="3" cy="12" r="0.9" fill="currentColor" stroke="none"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="donut-wrap">
+          <div id="breakdown-chart" class="breakdown-chart"></div>
+          <div class="donut-center"><span>Total</span><b>${brl(d.portfolio.totals.value_brl)}</b></div>
+        </div>
+        <div id="breakdown-legend" class="breakdown-legend"></div>
+      </div>
     </div>`;
+
+  renderBreakdownChart(d);
 }
 
 /* ---------- ativos ---------- */
@@ -791,7 +892,6 @@ function renderAssetHead(a) {
           <span class="head-logo">${logo(a.ticker, state.data)}</span>
           <span class="tag ${m.trend.toLowerCase()}">${m.trend}</span>
           <span class="tag">${cls(a.class)}</span>
-          ${a.synthetic ? `<span class="tag sim" title="Sem cotação ao vivo: série simulada.">simulado</span>` : ""}
           ${showCode ? `<span class="asset-code">${a.ticker}</span>` : ""}
         </div>
         <h1 class="asset-title">${a.name}</h1>
@@ -1071,20 +1171,33 @@ function renderIndicatorToggles() {
     const on = Boolean(state.indicators[ind.key]);
     return `<button type="button" class="ind-toggle${on ? " active" : ""}" data-indicator="${ind.key}"
       aria-pressed="${on}" title="${on ? "Ocultar" : "Mostrar"} ${ind.label}">
-      <i style="background:${ind.color}"></i>${ind.label}</button>`;
+      <i style="background:${indColor(ind.key, ind.color)}"></i>${ind.label}</button>`;
   }).join("");
 }
 
 function renderChartConfig() {
-  const box = $("#cfg-avg-price");
-  if (box) box.checked = state.showAvgPrice;
+  const avg = $("#cfg-avg-price");
+  if (avg) avg.checked = state.showAvgPrice;
+  const legend = $("#cfg-chart-legend");
+  if (legend) legend.checked = state.showLegend;
+}
+
+function rerenderChart() {
+  if (state.data?.assets[state.asset]) renderAssetChart(state.data.assets[state.asset]);
 }
 
 function setAvgPriceVisible(on) {
   state.showAvgPrice = on;
   saveChartPrefs();
   renderChartConfig();
-  if (state.data?.assets[state.asset]) renderAssetChart(state.data.assets[state.asset]);
+  rerenderChart();
+}
+
+function setLegendVisible(on) {
+  state.showLegend = on;
+  saveChartPrefs();
+  renderChartConfig();
+  rerenderChart();
 }
 
 function toggleChartConfig() {
@@ -1103,13 +1216,21 @@ function closeChartConfig() {
   $("#chart-config")?.setAttribute("aria-expanded", "false");
 }
 
-function toggleChartIndicators(force) {
+/* O menu de indicadores aberto/fechado é preferência global, não do ativo. */
+function applyIndicatorsOpen(open) {
+  state.indicatorsOpen = open;
   const row = $("#chart-indicators-row");
   const btn = $("#chart-indicators");
   if (!row || !btn) return;
-  const open = force ?? row.hidden;
   row.hidden = !open;
   btn.setAttribute("aria-expanded", String(open));
+}
+
+function toggleChartIndicators(force) {
+  const row = $("#chart-indicators-row");
+  if (!row) return;
+  applyIndicatorsOpen(force ?? row.hidden);
+  saveChartPrefs();
 }
 
 /* Preferências do gráfico valem para todos os ativos e ficam no navegador. */
@@ -1120,6 +1241,8 @@ function loadChartPrefs() {
     if (Number.isFinite(prefs.height)) state.chartHeight = Math.round(prefs.height);
     if (INTERVALS.includes(prefs.interval)) state.interval = prefs.interval;
     if (typeof prefs.avgPrice === "boolean") state.showAvgPrice = prefs.avgPrice;
+    if (typeof prefs.legend === "boolean") state.showLegend = prefs.legend;
+    if (typeof prefs.indicatorsOpen === "boolean") state.indicatorsOpen = prefs.indicatorsOpen;
     if (prefs.indicators && typeof prefs.indicators === "object") {
       INDICATORS.forEach((ind) => {
         if (typeof prefs.indicators[ind.key] === "boolean") state.indicators[ind.key] = prefs.indicators[ind.key];
@@ -1136,6 +1259,8 @@ function saveChartPrefs() {
       height: state.chartHeight,
       interval: state.interval,
       avgPrice: state.showAvgPrice,
+      legend: state.showLegend,
+      indicatorsOpen: state.indicatorsOpen,
       indicators: state.indicators,
     }));
   } catch {
@@ -1167,7 +1292,7 @@ function setChartHeight(height, persist = false) {
 
 // Alturas em % do container; sobram para o painel de preço o que os demais não usam.
 // O volume fica sobreposto ao preço, como no TradingView, e não ocupa um painel próprio.
-function chartGrids(panels) {
+function chartGrids(panels, extraRight = 0) {
   const gap = 3;
   const subs = { macd: 12, rsi: 12, stoch: 12, atr: 12 };
   const used = panels.reduce((sum, p) => sum + (subs[p] || 0), 0);
@@ -1176,7 +1301,7 @@ function chartGrids(panels) {
   let top = 3;
   for (const panel of panels) {
     const height = panel === "price" ? price : subs[panel];
-    grids.push({ left: 8, right: 62, top: `${top}%`, height: `${height}%` });
+    grids.push({ left: 8, right: 62 + extraRight, top: `${top}%`, height: `${height}%` });
     top += height + gap;
   }
   return grids;
@@ -1240,6 +1365,7 @@ function bindPriceScale(el, startPct, endPct) {
   zr.on("mouseup", stop);
   zr.on("globalout", stop);
   zr.on("dblclick", () => {
+    if (chartZoomKey) chartZoomMemory.delete(chartZoomKey);
     chartInstance.setOption({ yAxis: [{ min: null, max: null }] });
     chartInstance.dispatchAction({ type: "dataZoom", start: startPct, end: endPct });
   });
@@ -1301,7 +1427,9 @@ function showChartError(a, err) {
   chartInstance = null;
   const host = $("#asset-chart");
   const box = $("#asset-chart-error");
+  const legend = $("#chart-legend");
   if (!host || !box) return;
+  if (legend) legend.hidden = true;
   host.hidden = true;
   box.hidden = false;
   const reason = err && err.message ? err.message : "erro desconhecido";
@@ -1424,9 +1552,13 @@ function renderAssetChart(a) {
   const el = $("#asset-chart");
   chartInstance?.dispose();
   el.replaceChildren();
-  chartInstance = echarts.init(el);
+  // devicePixelRatio mínimo de 2: pavios e grades de 1px saem nítidos em telas Retina.
+  chartInstance = echarts.init(el, null, {
+    devicePixelRatio: Math.max(2, window.devicePixelRatio || 1),
+  });
   clearChartError();
   renderIndicatorToggles();
+  const tc = chartColors();
   el.setAttribute("aria-label", `Gráfico de candles de ${a.name} ou ${a.ticker}`);
 
   const ind = state.indicators;
@@ -1470,10 +1602,18 @@ function renderAssetChart(a) {
   }
   const x = [...dates, ...future, ...blanks];
   // Janela inicial legível: ~180 velas; o resto fica acessível arrastando.
+  // Se o mesmo ticker/intervalo já foi ajustado (zoom/pan), mantém o enquadramento.
   const visible = 180;
   const start = Math.max(0, last + 1 - visible);
-  const startPct = x.length > 1 ? (start / (x.length - 1)) * 100 : 0;
-  const endPct = x.length > 1 ? ((last + future.length) / (x.length - 1)) * 100 : 100;
+  const defaultStartPct = x.length > 1 ? (start / (x.length - 1)) * 100 : 0;
+  const defaultEndPct = x.length > 1 ? ((last + future.length) / (x.length - 1)) * 100 : 100;
+  chartZoomKey = `${a.ticker}:${interval}`;
+  const savedZoom = chartZoomMemory.get(chartZoomKey);
+  const canRestore = Array.isArray(savedZoom)
+    && Number.isFinite(savedZoom[0]) && Number.isFinite(savedZoom[1])
+    && savedZoom[1] > savedZoom[0] && savedZoom[0] >= 0 && savedZoom[1] <= 100;
+  const startPct = canRestore ? savedZoom[0] : defaultStartPct;
+  const endPct = canRestore ? savedZoom[1] : defaultEndPct;
   const pad = new Array(last).fill(null);
   const p10 = [...pad, lastClose, ...hs.map((h) => sc[h].p10_price)];
   const band = [...pad, 0, ...hs.map((h) => sc[h].p90_price - sc[h].p10_price)];
@@ -1514,10 +1654,10 @@ function renderAssetChart(a) {
   const lastGrid = panels.length - 1;
 
   const axisCommon = {
-    axisLine: { lineStyle: { color: "rgba(255,255,255,.09)" } },
+    axisLine: { lineStyle: { color: `rgba(${tc.tint},.09)` } },
     axisTick: { show: false },
-    axisLabel: { color: "#6b7484", fontSize: 10, fontFamily: "'SF Mono', ui-monospace, monospace" },
-    splitLine: { lineStyle: { color: "rgba(255,255,255,.05)" } },
+    axisLabel: { color: tc.faint, fontSize: 10, fontFamily: "'SF Mono', ui-monospace, monospace" },
+    splitLine: { lineStyle: { color: `rgba(${tc.tint},.05)` } },
   };
   const lightLabel = { ...axisCommon.axisLabel, fontSize: 9 };
 
@@ -1530,10 +1670,16 @@ function renderAssetChart(a) {
   // O eixo do volume é invisível e fica no mesmo grid do preço; o teto 4,2x
   // deixa as barras ocupando ~24% da altura, como o volume do TradingView.
   const yAxes = [
-    { scale: true, gridIndex: 0, position: "right", ...axisCommon, axisLine: { show: false } },
+    {
+      scale: true, gridIndex: 0, position: "right", ...axisCommon,
+      axisLine: { show: false },
+      axisLabel: { ...axisCommon.axisLabel, formatter: axisNum },
+    },
     {
       min: 0, max: volMax,
       gridIndex: 0, position: "right", show: false,
+      // O eixo do volume é só escala: sem rótulo no crosshair (senão aparece o volume).
+      axisPointer: { label: { show: false } },
     },
   ];
   const axisOf = { price: 0, volume: 1 };
@@ -1563,38 +1709,39 @@ function renderAssetChart(a) {
     });
   });
 
-  // Só a cotação ganha etiqueta no gutter: com o PM ao lado, as duas se sobrepõem
-  // sempre que o zoom aproxima os valores. O PM vira linha sem rótulo + chip no cabeçalho.
-  const markPill = (color, border) => ({
-    position: "end", distance: 3, color, fontSize: 9,
-    backgroundColor: "rgba(15,18,24,.95)", padding: [2, 4],
+  // Preço em destaque no gutter; o PM fica à direita dele, fora do alcance da pílula.
+  const markPill = (color, border, size = 9) => ({
+    position: "end", distance: 3, color, fontSize: size,
+    fontWeight: size > 9 ? 600 : 400,
+    backgroundColor: tc.tooltip, padding: [2, 4],
     borderColor: border, borderWidth: 1, borderRadius: 3,
   });
+  const pillWidth = (text, size) => {
+    const ctx = (pillWidth.ctx ||= document.createElement("canvas").getContext("2d"));
+    ctx.font = `600 ${size}px sans-serif`;
+    return ctx.measureText(text).width + 10;
+  };
+  const priceSize = 11;
   const priceText = nf(lastClose, lastClose >= 1000 ? 0 : 2);
+  const avgText = showAvgPrice && avgPrice != null ? `PM ${nf(avgPrice, avgPrice >= 1000 ? 0 : 2)}` : "";
+  const gutterExtra = avgText ? pillWidth(avgText, 9) + 8 : 0;
   const priceMarks = [];
-  if (showAvgPrice && avgPrice != null) {
+  if (avgText) {
     priceMarks.push({
       yAxis: avgPrice,
-      lineStyle: { color: "rgba(251,191,36,.7)", type: "dashed", width: 1 },
-      label: { show: false },
+      lineStyle: { color: tc.warn, opacity: 0.7, type: "dashed", width: 1 },
+      label: {
+        ...markPill(tc.warn, tc.warn),
+        distance: 3 + pillWidth(priceText, priceSize) + 5,
+        formatter: avgText,
+      },
     });
   }
   priceMarks.push({
     yAxis: lastClose,
-    lineStyle: { color: "rgba(230,233,239,.4)", type: "dashed", width: 1 },
-    label: { ...markPill("#e6e9ef", "rgba(230,233,239,.45)"), formatter: priceText },
+    lineStyle: { color: `rgba(${tc.tint},.4)`, type: "dashed", width: 1 },
+    label: { ...markPill(tc.text, `rgba(${tc.tint},.45)`, priceSize), formatter: priceText },
   });
-
-  const avgChip = $("#chart-avg");
-  if (avgChip) {
-    const showAvg = showAvgPrice && avgPrice != null;
-    avgChip.hidden = !showAvg;
-    if (showAvg) {
-      const diff = lastClose > 0 ? (lastClose / avgPrice - 1) * 100 : null;
-      avgChip.textContent =
-        `PM ${nf(avgPrice, avgPrice >= 1000 ? 0 : 2)}` + (diff == null ? "" : ` (${withSign(diff, 1)}%)`);
-    }
-  }
 
   const series = [
     {
@@ -1602,48 +1749,54 @@ function renderAssetChart(a) {
       data: ohlc,
       xAxisIndex: 0,
       yAxisIndex: 0,
+      // Corpo em ~72% do slot e pavio de 1px, como no TradingView; borda da mesma
+      // cor preenche o corpo quando o zoom-out deixa a vela com poucos pixels.
+      barWidth: "72%",
+      barMinWidth: 1,
       itemStyle: {
-        color: "#34d399", color0: "#f87171",
-        borderColor: "#34d399", borderColor0: "#f87171",
+        color: tc.pos, color0: tc.neg,
+        borderColor: tc.pos, borderColor0: tc.neg,
+        borderWidth: 1,
       },
+      emphasis: { disabled: true },
       markLine: { silent: true, symbol: "none", animation: false, data: priceMarks },
     },
   ];
 
   const priceLines = [
-    [ind.sma20, "SMA20", sma20, "#38bdf8", 0.7],
-    [ind.sma50, "SMA50", sma50, "#7dd3fc", 0.75],
-    [ind.sma200, "SMA200", sma200, "#a78bfa", 0.7],
-    [ind.ema9, "EMA9", ema9, "#22d3ee", 0.8],
-    [ind.ema21, "EMA21", ema21, "#fbbf24", 0.8],
-    [ind.ema50, "EMA50", ema50, "#c084fc", 0.75],
-    [ind.ema200, "EMA200", ema200, "#e879f9", 0.7],
-    [ind.vwap, "VWAP20", vwap, "#facc15", 0.75],
+    ["sma20", ind.sma20, "SMA20", sma20, "#38bdf8", 0.7],
+    ["sma50", ind.sma50, "SMA50", sma50, "#7dd3fc", 0.75],
+    ["sma200", ind.sma200, "SMA200", sma200, "#a78bfa", 0.7],
+    ["ema9", ind.ema9, "EMA9", ema9, "#22d3ee", 0.8],
+    ["ema21", ind.ema21, "EMA21", ema21, "#fbbf24", 0.8],
+    ["ema50", ind.ema50, "EMA50", ema50, "#c084fc", 0.75],
+    ["ema200", ind.ema200, "EMA200", ema200, "#e879f9", 0.7],
+    ["vwap", ind.vwap, "VWAP20", vwap, "#facc15", 0.75],
   ];
-  priceLines.forEach(([on, name, data, color, opacity]) => {
+  priceLines.forEach(([key, on, name, data, color, opacity]) => {
     if (!on) return;
     series.push({
       name, type: "line", data, xAxisIndex: 0, yAxisIndex: 0,
       symbol: "none", smooth: false,
-      lineStyle: { width: 1, color, opacity }, silent: true,
+      lineStyle: { width: 1, color: indColor(key, color), opacity }, silent: true,
     });
   });
   if (ind.supertrend) {
     series.push(
       {
         name: "Supertrend alta", type: "line", data: supertrend.up, xAxisIndex: 0, yAxisIndex: 0,
-        symbol: "none", lineStyle: { width: 1.4, color: "#34d399" }, silent: true,
+        symbol: "none", lineStyle: { width: 1.4, color: tc.pos }, silent: true,
       },
       {
         name: "Supertrend baixa", type: "line", data: supertrend.down, xAxisIndex: 0, yAxisIndex: 0,
-        symbol: "none", lineStyle: { width: 1.4, color: "#f87171" }, silent: true,
+        symbol: "none", lineStyle: { width: 1.4, color: tc.neg }, silent: true,
       },
     );
   }
   if (ind.psar) {
     series.push({
       name: "PSAR", type: "scatter", data: psar, xAxisIndex: 0, yAxisIndex: 0,
-      symbolSize: 3, itemStyle: { color: "#f472b6", opacity: 0.9 }, silent: true,
+      symbolSize: 3, itemStyle: { color: indColor("psar", "#f472b6"), opacity: 0.9 }, silent: true,
     });
   }
   if (ind.bb) {
@@ -1654,11 +1807,11 @@ function renderAssetChart(a) {
       },
       {
         name: "BB faixa", type: "line", data: bb.band, stack: "bb", xAxisIndex: 0, yAxisIndex: 0,
-        symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { color: "rgba(148,163,184,.10)" }, silent: true,
+        symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { color: `rgba(${tc.tint},.08)` }, silent: true,
       },
       {
         name: "BB média", type: "line", data: bb.mid, xAxisIndex: 0, yAxisIndex: 0,
-        symbol: "none", lineStyle: { width: 1, type: "dashed", color: "#94a3b8", opacity: 0.6 }, silent: true,
+        symbol: "none", lineStyle: { width: 1, type: "dashed", color: tc.muted, opacity: 0.6 }, silent: true,
       },
     );
   }
@@ -1671,19 +1824,19 @@ function renderAssetChart(a) {
         markLine: {
           silent: true, symbol: "none",
           data: [{ xAxis: dates[last] }],
-          lineStyle: { color: "#2a313b", type: "dashed" },
+          lineStyle: { color: `rgba(${tc.tint},.18)`, type: "dashed" },
           label: { show: false },
         },
       },
       {
         name: "P10–P90", type: "line", data: band, stack: "fan", xAxisIndex: 0, yAxisIndex: 0,
         symbol: "none", lineStyle: { opacity: 0 },
-        areaStyle: { color: "rgba(125,211,252,.12)" }, silent: true,
+        areaStyle: { color: `rgba(${tc.accentRgb},.12)` }, silent: true,
       },
       {
         id: "p50",
         name: "P50", type: "line", data: p50, xAxisIndex: 0, yAxisIndex: 0,
-        symbol: "none", lineStyle: { width: 1, type: "dashed", color: "#7dd3fc", opacity: 0.8 }, silent: true,
+        symbol: "none", lineStyle: { width: 1, type: "dashed", color: tc.accent, opacity: 0.8 }, silent: true,
       },
     );
   }
@@ -1691,7 +1844,7 @@ function renderAssetChart(a) {
   series.push({
     type: "bar", data: c.map((r) => Math.min(r[5], volCap)), xAxisIndex: 0, yAxisIndex: axisOf.volume,
     barWidth: "55%", z: 1, silent: true,
-    itemStyle: { color: (p) => (c[p.dataIndex][4] >= c[p.dataIndex][1] ? "rgba(52,211,153,.28)" : "rgba(248,113,113,.28)") },
+    itemStyle: { color: (p) => (c[p.dataIndex][4] >= c[p.dataIndex][1] ? `rgba(${tc.posRgb},.28)` : `rgba(${tc.negRgb},.28)`) },
   });
 
   if (ind.macd) {
@@ -1699,16 +1852,16 @@ function renderAssetChart(a) {
     series.push(
       {
         type: "bar", data: macd.hist, xAxisIndex: gi, yAxisIndex: axisOf.macd,
-        itemStyle: { color: (p) => (p.value >= 0 ? "rgba(52,211,153,.55)" : "rgba(248,113,113,.55)") },
+        itemStyle: { color: (p) => (p.value >= 0 ? `rgba(${tc.posRgb},.55)` : `rgba(${tc.negRgb},.55)`) },
         silent: true,
       },
       {
         name: "MACD", type: "line", data: macd.dif, xAxisIndex: gi, yAxisIndex: axisOf.macd,
-        symbol: "none", lineStyle: { width: 1, color: "#7dd3fc" }, silent: true,
+        symbol: "none", lineStyle: { width: 1, color: tc.accent }, silent: true,
       },
       {
         name: "Sinal", type: "line", data: macd.dea, xAxisIndex: gi, yAxisIndex: axisOf.macd,
-        symbol: "none", lineStyle: { width: 1, color: "#fbbf24", opacity: 0.8 }, silent: true,
+        symbol: "none", lineStyle: { width: 1, color: tc.warn, opacity: 0.8 }, silent: true,
       },
     );
   }
@@ -1716,10 +1869,10 @@ function renderAssetChart(a) {
     const gi = gridOf.rsi;
     series.push({
       name: "RSI", type: "line", data: rsi, xAxisIndex: gi, yAxisIndex: axisOf.rsi,
-      symbol: "none", lineStyle: { width: 1, color: "#fbbf24" }, silent: true,
+      symbol: "none", lineStyle: { width: 1, color: tc.warn }, silent: true,
       markLine: {
         silent: true, symbol: "none", label: { show: false },
-        lineStyle: { color: "rgba(255,255,255,.16)", type: "dashed" },
+        lineStyle: { color: `rgba(${tc.tint},.16)`, type: "dashed" },
         data: [{ yAxis: 70 }, { yAxis: 30 }],
       },
     });
@@ -1729,20 +1882,20 @@ function renderAssetChart(a) {
     series.push(
       {
         name: "%K", type: "line", data: stoch.k, xAxisIndex: gi, yAxisIndex: axisOf.stoch,
-        symbol: "none", lineStyle: { width: 1, color: "#f472b6" }, silent: true,
+        symbol: "none", lineStyle: { width: 1, color: indColor("stoch", "#f472b6") }, silent: true,
         markLine: {
           silent: true, symbol: "none", label: { show: false },
-          lineStyle: { color: "rgba(255,255,255,.16)", type: "dashed" },
+          lineStyle: { color: `rgba(${tc.tint},.16)`, type: "dashed" },
           data: [{ yAxis: 80 }, { yAxis: 20 }],
         },
       },
       {
         name: "%D", type: "line", data: stoch.d, xAxisIndex: gi, yAxisIndex: axisOf.stoch,
-        symbol: "none", lineStyle: { width: 1, type: "dashed", color: "#7dd3fc", opacity: 0.8 }, silent: true,
+        symbol: "none", lineStyle: { width: 1, type: "dashed", color: tc.accent, opacity: 0.8 }, silent: true,
       },
       {
         name: "%J", type: "line", data: stoch.j, xAxisIndex: gi, yAxisIndex: axisOf.stoch,
-        symbol: "none", lineStyle: { width: 1, type: "dotted", color: "#a78bfa" }, silent: true,
+        symbol: "none", lineStyle: { width: 1, type: "dotted", color: tc.violet }, silent: true,
       },
     );
   }
@@ -1750,61 +1903,122 @@ function renderAssetChart(a) {
     const gi = gridOf.atr;
     series.push({
       name: "ATR", type: "line", data: atr, xAxisIndex: gi, yAxisIndex: axisOf.atr,
-      symbol: "none", lineStyle: { width: 1, color: "#fca5a5" }, silent: true,
+      symbol: "none", lineStyle: { width: 1, color: indColor("atr", "#fca5a5") }, silent: true,
     });
   }
+
+  const legendEl = $("#chart-legend");
+  // Números sem o prefixo da moeda: o ticker/intervalo já dão o contexto na legenda.
+  const px = (v) => nf(v, Math.abs(v) < 1 ? 4 : 2);
+  const volText = (v) =>
+    v >= 1e9 ? `${nf(v / 1e9, 1)} bi`
+      : v >= 1e6 ? `${nf(v / 1e6, 1)} mi`
+        : v >= 1e3 ? `${nf(v / 1e3, 1)} mil`
+          : nf(v, 0);
+  // Indicadores ligados viram a segunda linha da legenda, como no TradingView.
+  const hoverExtras = (i) => {
+    const extra = [];
+    const extraLines = [
+      [ind.sma20, "SMA20", sma20],
+      [ind.sma50, "SMA50", sma50],
+      [ind.sma200, "SMA200", sma200],
+      [ind.ema9, "EMA9", ema9],
+      [ind.ema21, "EMA21", ema21],
+      [ind.ema50, "EMA50", ema50],
+      [ind.ema200, "EMA200", ema200],
+      [ind.vwap, "VWAP20", vwap],
+    ];
+    extraLines.forEach(([on, name, data]) => {
+      if (on && data[i] != null) extra.push(`${name} ${px(data[i])}`);
+    });
+    if (ind.supertrend && supertrend.up[i] != null) extra.push(`Supertrend ${px(supertrend.up[i])} (alta)`);
+    if (ind.supertrend && supertrend.down[i] != null) extra.push(`Supertrend ${px(supertrend.down[i])} (baixa)`);
+    if (ind.psar && psar[i] != null) extra.push(`PSAR ${px(psar[i])}`);
+    if (ind.bb && bb.mid[i] != null) extra.push(`BB ${px(bb.lower[i])}–${px(bb.upper[i])}`);
+    if (ind.macd && macd.dif[i] != null) extra.push(`MACD ${nf(macd.dif[i], 3)} · sinal ${nf(macd.dea[i], 3)}`);
+    if (ind.rsi && rsi[i] != null) extra.push(`RSI ${nf(rsi[i], 1)}`);
+    if (ind.stoch && stoch.k[i] != null) extra.push(`Stoch %K ${nf(stoch.k[i], 1)} · %D ${nf(stoch.d[i], 1)} · %J ${nf(stoch.j[i], 1)}`);
+    if (ind.atr && atr[i] != null) extra.push(`ATR ${nf(atr[i], 2)}`);
+    return extra.join(" · ");
+  };
+  const legendHtml = (i) => {
+    if (!Number.isFinite(i) || i < 0) i = last;
+    if (i > last) {
+      // Fora do último nó do leque a projeção se repete: não some ao passar o mouse.
+      const k = Math.max(0, Math.min(i - last - 1, future.length - 1));
+      const h = hs[k];
+      const s = h != null ? sc[h] : null;
+      if (s) {
+        return `<span class="clg-ticker">${esc(a.ticker)}</span>`
+          + `<span class="clg-dim">projeção ${h}d</span>`
+          + `<span><span class="clg-key">P10</span><span class="clg-val">${px(s.p10_price)}</span></span>`
+          + `<span><span class="clg-key">P50</span><span class="clg-val">${px(s.p50_price)}</span></span>`
+          + `<span><span class="clg-key">P90</span><span class="clg-val">${px(s.p90_price)}</span></span>`
+          + `<span class="clg-dim">${nf(s.prob_up, 0)}% de alta</span>`;
+      }
+      i = last;
+    }
+    const row = c[i];
+    const prev = i > 0 ? c[i - 1][4] : row[1];
+    const chg = prev ? ((row[4] - prev) / prev) * 100 : 0;
+    const extra = hoverExtras(i);
+    return `<span class="clg-ticker">${esc(a.ticker)}</span>`
+      + `<span class="clg-dim">${interval.toUpperCase()} · ${candleLabel(row[0], interval)}</span>`
+      + `<span><span class="clg-key">A</span><span class="clg-val">${px(row[1])}</span></span>`
+      + `<span><span class="clg-key">Mx</span><span class="clg-val">${px(row[2])}</span></span>`
+      + `<span><span class="clg-key">Mn</span><span class="clg-val">${px(row[3])}</span></span>`
+      + `<span><span class="clg-key">F</span><span class="clg-val">${px(row[4])}</span></span>`
+      + `<span class="clg-chg ${chg >= 0 ? "pos" : "neg"}">${chg > 0 ? "+" : ""}${nf(chg, 2)}%</span>`
+      + `<span class="clg-dim">vol ${volText(row[5])}</span>`
+      + (extra ? `<span class="clg-extra">${extra}</span>` : "");
+  };
 
   chartInstance.setOption({
     animation: false,
     backgroundColor: "transparent",
-    grid: chartGrids(panels),
-    axisPointer: { link: [{ xAxisIndex: "all" }], label: { backgroundColor: "#1a202b" } },
+    grid: chartGrids(panels, gutterExtra),
+    // Crosshair em cruz: linha vertical em todos os painéis e rótulos nos eixos,
+    // como no TradingView. O texto da vela fica na legenda fixa acima do canvas.
+    axisPointer: {
+      type: "cross",
+      link: [{ xAxisIndex: "all" }],
+      snap: true,
+      lineStyle: { color: `rgba(${tc.tint},.45)`, width: 1, type: "dashed" },
+      crossStyle: { color: `rgba(${tc.tint},.45)`, width: 1, type: "dashed" },
+      label: {
+        backgroundColor: tc.surface3,
+        borderColor: tc.border,
+        borderWidth: 1,
+        color: tc.text,
+        fontSize: 10,
+        padding: [3, 5],
+      },
+    },
     tooltip: {
       trigger: "axis",
-      backgroundColor: "rgba(15,18,24,.97)",
-      borderColor: "rgba(255,255,255,.12)",
-      padding: [9, 12],
-      textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "-apple-system, 'SF Pro Text', sans-serif" },
-      formatter: (params) => {
-        if (!params.length) return "";
-        const i = params[0].dataIndex;
-        if (i > last) {
-          const h = hs[i - last - 1];
-          const s = h != null ? sc[h] : null;
-          if (!s) return `<b>${x[i]}</b><br/><span style="color:#9aa4b5">sem dados</span>`;
-          return `<b>Faixa em ${h} dias</b><br/>${future[i - last - 1]}<br/>
-            P90 <b>${cash(s.p90_price)}</b><br/>
-            P50 ${cash(s.p50_price)}<br/>
-            P10 ${cash(s.p10_price)}<br/>
-            <span style="color:#9aa4b5">${nf(s.prob_up, 0)}% de chance de alta</span>`;
-        }
-        const row = c[i];
-        const extra = [];
-        const extraLines = [
-          [ind.sma20, "SMA20", sma20],
-          [ind.sma50, "SMA50", sma50],
-          [ind.sma200, "SMA200", sma200],
-          [ind.ema9, "EMA9", ema9],
-          [ind.ema21, "EMA21", ema21],
-          [ind.ema50, "EMA50", ema50],
-          [ind.ema200, "EMA200", ema200],
-          [ind.vwap, "VWAP20", vwap],
-        ];
-        extraLines.forEach(([on, name, data]) => {
-          if (on && data[i] != null) extra.push(`${name} ${cash(data[i])}`);
-        });
-        if (ind.supertrend && supertrend.up[i] != null) extra.push(`Supertrend ${cash(supertrend.up[i])} (alta)`);
-        if (ind.supertrend && supertrend.down[i] != null) extra.push(`Supertrend ${cash(supertrend.down[i])} (baixa)`);
-        if (ind.psar && psar[i] != null) extra.push(`PSAR ${cash(psar[i])}`);
-        if (ind.bb && bb.mid[i] != null) extra.push(`BB ${cash(bb.lower[i])}–${cash(bb.upper[i])}`);
-        if (ind.macd && macd.dif[i] != null) extra.push(`MACD ${nf(macd.dif[i], 3)} · sinal ${nf(macd.dea[i], 3)}`);
-        if (ind.rsi && rsi[i] != null) extra.push(`RSI ${nf(rsi[i], 1)}`);
-        if (ind.stoch && stoch.k[i] != null) extra.push(`Stoch %K ${nf(stoch.k[i], 1)} · %D ${nf(stoch.d[i], 1)} · %J ${nf(stoch.j[i], 1)}`);
-        if (ind.atr && atr[i] != null) extra.push(`ATR ${nf(atr[i], 2)}`);
-        return `<b>${row[0]}</b><br/>
-          abertura ${cash(row[1])} · fechamento <b>${cash(row[4])}</b><br/>
-          máxima ${cash(row[2])} · mínima ${cash(row[3])} · vol ${nf(row[5], 0)}
-          ${extra.length ? `<br/><span style="color:#9aa4b5">${extra.join(" · ")}</span>` : ""}`;
+      // O box flutuante sai de cena: a leitura da vela fica na legenda fixa.
+      // O tooltip permanece só para acionar o crosshair e os rótulos dos eixos.
+      backgroundColor: "transparent",
+      borderWidth: 0,
+      padding: 0,
+      formatter: () => "",
+      axisPointer: {
+        type: "cross",
+        label: {
+          backgroundColor: tc.surface3,
+          borderColor: tc.border,
+          borderWidth: 1,
+          color: tc.text,
+          fontSize: 10,
+          padding: [3, 5],
+          formatter: (p) => {
+            // Eixo de preço: número; eixo de tempo: categoria (data).
+            if (typeof p.value === "number") return axisNum(p.value);
+            const v = String(p.value ?? "");
+            // Datas do leque não têm hora: rótulo curto qualquer que seja o intervalo.
+            return v.length === 10 ? v.slice(8, 10) + "/" + v.slice(5, 7) : candleLabel(v, interval);
+          },
+        },
       },
     },
     xAxis: panels.map((_, i) => ({
@@ -1825,6 +2039,135 @@ function renderAssetChart(a) {
 
   bindPriceScale(el, startPct, endPct);
 
+  // Legenda fixa: opcional (config do gráfico), segue a vela sob o cursor.
+  if (legendEl) {
+    legendEl.hidden = !state.showLegend;
+    legendEl.innerHTML = legendHtml(last);
+    if (state.showLegend) {
+      const zr = chartInstance.getZr();
+      zr.on("mousemove", (e) => {
+        // Vale qualquer painel: a legenda reage inclusive sobre RSI, MACD e afins.
+        const model = chartInstance.getModel();
+        let gi = -1;
+        for (let k = 0; k < panels.length; k += 1) {
+          const g = model.getComponent("grid", k).coordinateSystem.getRect();
+          if (
+            e.offsetX >= g.x && e.offsetX <= g.x + g.width
+            && e.offsetY >= g.y - 6 && e.offsetY <= g.y + g.height + 6
+          ) { gi = k; break; }
+        }
+        if (gi < 0) return;
+        let i = chartInstance.convertFromPixel({ xAxisIndex: gi }, e.offsetX);
+        if (Array.isArray(i)) i = i[0];
+        if (Number.isFinite(i)) legendEl.innerHTML = legendHtml(Math.round(i));
+      });
+      zr.on("globalout", () => { legendEl.innerHTML = legendHtml(last); });
+    }
+  }
+
+  // Régua: Shift + arrastar mede a variação de preço na vertical, como no TradingView.
+  chartMeasureAbort?.abort();
+  const measureAbort = new AbortController();
+  chartMeasureAbort = measureAbort;
+  const measureEl = document.createElement("div");
+  measureEl.className = "chart-measure";
+  el.appendChild(measureEl);
+  let measure = null;
+  let measuring = false;
+
+  const gridRect = () => chartInstance.getModel().getComponent("grid", 0).coordinateSystem.getRect();
+  const indexAt = (clientX) => {
+    const offsetX = clientX - el.getBoundingClientRect().left;
+    let i = chartInstance.convertFromPixel({ xAxisIndex: 0 }, offsetX);
+    if (Array.isArray(i)) i = i[0];
+    return Number.isFinite(i) ? Math.max(0, Math.min(last, Math.round(i))) : null;
+  };
+  // A variação vem da posição vertical do cursor, não do fechamento do candle.
+  const priceAt = (clientY) => {
+    const g = gridRect();
+    const offsetY = Math.max(g.y, Math.min(g.y + g.height, clientY - el.getBoundingClientRect().top));
+    let p = chartInstance.convertFromPixel({ yAxisIndex: 0 }, offsetY);
+    if (Array.isArray(p)) p = p[0];
+    return Number.isFinite(p) ? p : null;
+  };
+
+  const drawMeasure = () => {
+    if (!measure) {
+      measureEl.replaceChildren();
+      return;
+    }
+    const i0 = Math.min(measure.i0, measure.i1);
+    const i1 = Math.max(measure.i0, measure.i1);
+    const p0 = measure.p0;
+    const p1 = measure.p1;
+    const pct = p0 ? ((p1 - p0) / p0) * 100 : 0;
+    const cls = pct >= 0 ? "pos" : "neg";
+    const x0 = chartInstance.convertToPixel({ xAxisIndex: 0 }, i0);
+    const x1 = chartInstance.convertToPixel({ xAxisIndex: 0 }, i1);
+    const y0 = chartInstance.convertToPixel({ yAxisIndex: 0 }, p0);
+    const y1 = chartInstance.convertToPixel({ yAxisIndex: 0 }, p1);
+    const left = Math.min(x0, x1);
+    const width = Math.max(1, Math.abs(x1 - x0));
+    const bars = i1 - i0;
+    const tagY = Math.max(20, Math.min(Math.min(y0, y1) - 18, el.clientHeight - 20));
+    const tagX = Math.max(120, Math.min((x0 + x1) / 2, el.clientWidth - 120));
+    measureEl.innerHTML =
+      `<i class="m-area ${cls}" style="left:${left}px;top:${Math.min(y0, y1)}px;width:${width}px;height:${Math.max(1, Math.abs(y1 - y0))}px"></i>`
+      + `<i class="m-vline" style="left:${x0}px"></i><i class="m-vline" style="left:${x1}px"></i>`
+      + `<i class="m-hline" style="left:${left}px;top:${y0}px;width:${width}px"></i>`
+      + `<i class="m-hline" style="left:${left}px;top:${y1}px;width:${width}px"></i>`
+      + `<span class="m-tag ${cls}" style="left:${tagX}px;top:${tagY}px">`
+      + `<b>${pct > 0 ? "+" : ""}${nf(pct, 2)}%</b>`
+      + `<span>${px(p0)} → ${px(p1)}${bars ? ` · ${bars} ${bars === 1 ? "barra" : "barras"}` : ""}</span></span>`;
+  };
+
+  const onMeasureDown = (ev) => {
+    if (!ev.shiftKey) {
+      if (measure) {
+        measure = null;
+        drawMeasure();
+      }
+      return;
+    }
+    const i = indexAt(ev.clientX);
+    const p = priceAt(ev.clientY);
+    if (i == null || p == null) return;
+    // Capturado antes do ECharts: sem isso o gráfico também deslizaria junto.
+    ev.preventDefault();
+    ev.stopPropagation();
+    measure = { i0: i, i1: i, p0: p, p1: p };
+    measuring = true;
+    drawMeasure();
+  };
+  const onMeasureMove = (ev) => {
+    if (!measuring || !measure) return;
+    const i = indexAt(ev.clientX);
+    const p = priceAt(ev.clientY);
+    if (i == null || p == null) return;
+    measure.i1 = i;
+    measure.p1 = p;
+    drawMeasure();
+  };
+  el.addEventListener("mousedown", onMeasureDown, { capture: true, signal: measureAbort.signal });
+  // Na window: arrastar para fora do gráfico continua medindo, com clamp nas bordas.
+  window.addEventListener("mousemove", onMeasureMove, { signal: measureAbort.signal });
+  window.addEventListener("mouseup", () => { measuring = false; }, { signal: measureAbort.signal });
+  chartClearMeasure = () => {
+    if (!measure) return false;
+    measure = null;
+    drawMeasure();
+    return true;
+  };
+
+  // Guarda o enquadramento para sobreviver a troca de indicador, altura e expandir.
+  chartInstance.on("dataZoom", () => {
+    const dz = chartInstance.getOption().dataZoom?.[0];
+    if (!dz || !Number.isFinite(dz.start) || !Number.isFinite(dz.end)) return;
+    chartZoomMemory.set(chartZoomKey, [dz.start, dz.end]);
+    if (chartZoomMemory.size > 24) chartZoomMemory.delete(chartZoomMemory.keys().next().value);
+    chartClearMeasure?.();
+  });
+
   document.querySelectorAll("[data-interval]").forEach((b) => {
     const needsIntraday = b.dataset.interval === "1h" || b.dataset.interval === "4h";
     b.hidden = needsIntraday && !intradayAvailable;
@@ -1832,13 +2175,6 @@ function renderAssetChart(a) {
     b.classList.toggle("active", on);
     b.setAttribute("aria-pressed", String(on));
   });
-
-  // Selo de dados simulados: o fallback do build não pode passar por cotação real.
-  const badge = $("#chart-source");
-  if (badge) {
-    const simulated = a.data_source === "mock" || state.data?.source === "mock" || a.synthetic === true;
-    badge.hidden = !simulated;
-  }
 
   const symbol = a.class === "moeda"
     ? "FX_IDC:" + a.ticker
@@ -1849,6 +2185,7 @@ function renderAssetChart(a) {
 }
 
 function resetChartView() {
+  if (chartZoomKey) chartZoomMemory.delete(chartZoomKey);
   if (state.view === "ativos" && state.asset && state.data) {
     renderAssetChart(state.data.assets[state.asset]);
   }
@@ -1940,7 +2277,7 @@ function renderAssetCards(a) {
   const selectedScenario = a.scenarios[String(horizon)];
   const parts = a.score.parts.map((p) => {
     const ratio = p.points / p.max;
-    const color = ratio >= 0.7 ? "#34d399" : ratio >= 0.4 ? "#7dd3fc" : "#f87171";
+    const color = ratio >= 0.7 ? cssVar("--pos") : ratio >= 0.4 ? cssVar("--accent") : cssVar("--neg");
     return `<div class="score-part">
       <span>${p.name}</span>
       <span class="num ${p.points ? "" : "faint"}">${nf(p.points, 0)}<em>/${p.max}</em></span>
@@ -1994,7 +2331,7 @@ function renderAssetCards(a) {
           <ul class="analysis">${an.bullets.map((b) => `<li class="${b.tone}">${b.text}</li>`).join("")}</ul>
         </div>` : "";
 
-  const src = a.fundamentals ? (state.data.source === "mock" ? "simulado" : "fundamentus") : "sem dados";
+  const src = a.fundamentals ? "fundamentus" : "sem dados";
 
   $("#asset-cards").innerHTML = `
     <div class="asset-grid">
@@ -2101,7 +2438,7 @@ function scannerRows(d) {
 
   return rows.map((s) => `
     <tr ${d.assets[s.ticker] ? `class="clickable" data-asset="${s.ticker}"` : ""}>
-      <td class="td-ticker">${tickerCell(s.ticker, s.name, s.class, d, s.synthetic)}</td>
+      <td class="td-ticker">${tickerCell(s.ticker, s.name, s.class, d)}</td>
       <td class="num td-price">${money(s.price, s.currency)}</td>
       ${SCAN_RETURNS.map(([k]) => `<td class="num td-ret">${pctArrow(s[k])}</td>`).join("")}
       <td class="num td-scan-spark hide-sm" title="60 dias">
@@ -2182,8 +2519,58 @@ const signedUsd = (v, d = 2) =>
   (v > 0 ? "+" : v < 0 ? "−" : "") + "US$ " + nf(Math.abs(v), d);
 const usdArrow = (v) => `<span class="${signCls(v)}">${v ? arrow(v) + " " : ""}${signedUsd(v)}</span>`;
 
+let binancePolling = false;
+
+/* A conta Binance sai do build (API assinada é lenta): a aba busca em /api/binance
+   e mostra o spinner até ela responder, sem segurar o resto do painel. */
+function renderBinancePending() {
+  const summary = $("#binance-summary");
+  const holdings = $("#binance-holdings");
+  summary.classList.remove("account-hero--error");
+  summary.innerHTML = `
+    <div class="account-loading">
+      <span class="account-spinner" aria-hidden="true"></span>
+      <div>
+        <b>Lendo a conta Binance</b>
+        <p>Spot e Simple Earn pela API assinada. O resto do painel já está pronto.</p>
+      </div>
+    </div>`;
+  holdings.hidden = true;
+  pollBinance();
+}
+
+function pollBinance() {
+  if (binancePolling) return;
+  binancePolling = true;
+  const tick = async () => {
+    try {
+      const s = await (await fetch("/api/binance", { cache: "no-store" })).json();
+      if (s.status === "ready") {
+        state.data.binance = s.account;
+      } else if (s.status === "error") {
+        state.data.binance = {
+          ok: false,
+          configured: true,
+          reason: "Não foi possível ler a conta Binance.",
+          detail: s.error,
+        };
+      } else {
+        setTimeout(tick, 700);
+        return;
+      }
+    } catch (_) {
+      setTimeout(tick, 1500);
+      return;
+    }
+    binancePolling = false;
+    if (state.view === "binance") renderBinance(state.data);
+  };
+  tick();
+}
+
 function renderBinance(d) {
   const b = d.binance;
+  if (b && b.pending) return renderBinancePending();
   const summary = $("#binance-summary");
   const holdings = $("#binance-holdings");
   summary.classList.toggle("account-hero--error", !b || !b.ok);
@@ -2232,7 +2619,8 @@ function renderBinance(d) {
     ...(restValue > 0 ? [{ name: "Outros", value: restValue }] : []),
   ];
   const topShare = priced[0] ? (priced[0].value_usdt / b.total_usdt) * 100 : 0;
-  const binancePalette = ["#f0b90b", "#7dd3fc", "#34d399", "#a78bfa", "#94a3b8"];
+  const bc = chartColors();
+  const binancePalette = [cssVar("--bnb", "#f0b90b"), bc.accent, bc.pos, bc.violet, bc.muted];
 
   summary.innerHTML = `
     <div class="panel-title" style="grid-column:1/-1">
@@ -2369,10 +2757,10 @@ function renderBinance(d) {
       backgroundColor: "transparent",
       tooltip: {
         trigger: "item",
-        backgroundColor: "rgba(15,18,24,.97)",
-        borderColor: "rgba(255,255,255,.12)",
+        backgroundColor: bc.tooltip,
+        borderColor: bc.border,
         padding: [8, 11],
-        textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "-apple-system, 'SF Pro Text', sans-serif" },
+        textStyle: { color: bc.text, fontSize: 11.5, fontFamily: "-apple-system, 'SF Pro Text', sans-serif" },
         formatter: (p) => `<b>${p.name}</b><br/>US$ ${nf(p.value)} · ${nf(p.percent, 1)}%`,
       },
       series: [{
@@ -2380,7 +2768,7 @@ function renderBinance(d) {
         radius: ["58%", "90%"],
         center: ["50%", "50%"],
         startAngle: 90,
-        itemStyle: { borderColor: "#0f1218", borderWidth: 2 },
+        itemStyle: { borderColor: bc.surface, borderWidth: 2 },
         label: { show: false },
         emphasis: { scaleSize: 5 },
         data: comp.map((c, i) => ({
@@ -2577,6 +2965,16 @@ function renderData() {
       <button class="seg-btn ${s.llm ? "active" : ""}" data-llm-value="1"
         aria-pressed="${s.llm}" ${canToggle ? "" : "disabled"}>Ligada</button>
     </div>`;
+  $("#data-theme-panel").innerHTML = `
+    <div class="panel-title">
+      <h2>Tema</h2>
+      <span class="hint">aplica na hora e fica salvo neste navegador</span>
+    </div>
+    <div class="seg theme-seg" role="group" aria-label="Tema do site">
+      ${THEMES.map((t) => `<button class="seg-btn ${currentTheme() === t.key ? "active" : ""}"
+        data-theme="${t.key}" aria-pressed="${currentTheme() === t.key}">
+        <i class="swatch" style="background:${t.swatch}"></i>${t.label}</button>`).join("")}
+    </div>`;
   updateDataStatus();
 }
 
@@ -2745,22 +3143,24 @@ function renderIAChart(d) {
   const el = $("#ia-projection-chart");
   if (!el) return;
   const proj = d.ai?.projection || {};
+  const p30card = proj["30"];
   const p90card = proj["90"];
   const p180card = proj["180"];
   const today = d.portfolio?.totals?.value_brl;
-  if (!p90card || !p180card || today == null) {
+  if (!p30card || !p90card || !p180card || today == null) {
     el.innerHTML = `<p class="hint">Sem histórico suficiente para projetar a carteira.</p>`;
     return;
   }
 
   const draw = () => {
     if (!el.isConnected) return;
+    const tc = chartColors();
     iaChart?.dispose();
     iaChart = echarts.init(el);
-    const labels = ["Hoje", "3 meses", "6 meses"];
-    const p10 = [today, p90card.p10_price, p180card.p10_price];
-    const p90 = [today, p90card.p90_price, p180card.p90_price];
-    const p50 = [today, p90card.p50_price, p180card.p50_price];
+    const labels = ["Hoje", "1 mês", "3 meses", "6 meses"];
+    const p10 = [today, p30card.p10_price, p90card.p10_price, p180card.p10_price];
+    const p90 = [today, p30card.p90_price, p90card.p90_price, p180card.p90_price];
+    const p50 = [today, p30card.p50_price, p90card.p50_price, p180card.p50_price];
     const band = p90.map((v, i) => v - p10[i]);
 
     iaChart.setOption({
@@ -2769,30 +3169,31 @@ function renderIAChart(d) {
       grid: { left: 8, right: 34, top: 16, bottom: 8, containLabel: true },
       tooltip: {
         trigger: "axis",
-        backgroundColor: "rgba(20,25,34,.97)",
-        borderColor: "rgba(255,255,255,.13)",
+        backgroundColor: tc.tooltip,
+        borderColor: tc.border,
         padding: [8, 11],
-        textStyle: { color: "#eef1f6", fontSize: 11.5, fontFamily: "inherit" },
+        textStyle: { color: tc.text, fontSize: 11.5, fontFamily: "inherit" },
         formatter: (points) => {
           const i = points[0].dataIndex;
+          const rel = (v) => (i === 0 || !today ? "" : ` <span style="color:${tc.muted}">(${pct((v / today - 1) * 100, 1)})</span>`);
           return `<b>${labels[i]}</b><br/>
-            P10 ${brl(p10[i])}<br/>mediana <b>${brl(p50[i])}</b><br/>P90 ${brl(p90[i])}`;
+            P10 ${brl(p10[i])}${rel(p10[i])}<br/>mediana <b>${brl(p50[i])}</b>${rel(p50[i])}<br/>P90 ${brl(p90[i])}${rel(p90[i])}`;
         },
       },
       xAxis: {
         type: "category",
         boundaryGap: false,
         data: labels,
-        axisLine: { lineStyle: { color: "rgba(255,255,255,.12)" } },
+        axisLine: { lineStyle: { color: `rgba(${tc.tint},.12)` } },
         axisTick: { show: false },
-        axisLabel: { color: "#93a0b4", fontSize: 10.5 },
+        axisLabel: { color: tc.muted, fontSize: 10.5 },
       },
       yAxis: {
         type: "value",
         scale: true,
-        splitLine: { lineStyle: { color: "rgba(255,255,255,.06)" } },
+        splitLine: { lineStyle: { color: `rgba(${tc.tint},.06)` } },
         axisLabel: {
-          color: "#93a0b4",
+          color: tc.muted,
           fontSize: 10.5,
           formatter: (v) => (v >= 1000 ? "R$ " + nf(v / 1000, 0) + "k" : "R$ " + nf(v, 0)),
         },
@@ -2805,13 +3206,13 @@ function renderIAChart(d) {
         {
           name: "P10–P90", type: "line", data: band, stack: "fan",
           symbol: "none", lineStyle: { opacity: 0 },
-          areaStyle: { color: "rgba(125,211,252,.12)" }, silent: true,
+          areaStyle: { color: `rgba(${tc.accentRgb},.12)` }, silent: true,
         },
         {
           name: "P50", type: "line", data: p50,
           symbol: "circle", symbolSize: 5, smooth: false,
-          lineStyle: { width: 2, color: "#7dd3fc" },
-          itemStyle: { color: "#7dd3fc" }, silent: true,
+          lineStyle: { width: 2, color: tc.accent },
+          itemStyle: { color: tc.accent }, silent: true,
         },
       ],
     });
@@ -2823,14 +3224,21 @@ function renderIAChart(d) {
   });
 }
 
-function iaProjectionCard(label, card) {
+function iaProjectionCard(label, card, today) {
   if (!card) return "";
-  if (!card) return "";
+  const growth = (price) => today ? (price / today - 1) * 100 : null;
+  const central = growth(card.p50_price);
+  const low = growth(card.p10_price);
+  const high = growth(card.p90_price);
   return `<div class="panel ia-projection-card">
     <div class="panel-title"><h2>${label}</h2><span class="hint">faixa histórica</span></div>
-    <div class="stat"><div class="label">cenário central</div><b>${money(card.p50_price, "R$")}</b></div>
+    <div class="stat"><div class="label">cenário central</div><b>${money(card.p50_price, "R$")}</b>
+      ${central == null ? "" : `<div class="ia-growth ${signCls(central)}">${pct(central, 1)} · ${signedBrl(card.p50_price - today)}</div>`}
+    </div>
     <div class="ia-range">
-      <span>${money(card.p10_price, "R$")}</span><i></i><span>${money(card.p90_price, "R$")}</span>
+      <span>${money(card.p10_price, "R$")}${low == null ? "" : `<small>${pct(low, 1)}</small>`}</span>
+      <i></i>
+      <span>${money(card.p90_price, "R$")}${high == null ? "" : `<small>${pct(high, 1)}</small>`}</span>
     </div>
     <div class="hint">80% dos casos entre os extremos · ${nf(card.prob_up, 0)}% de chance de alta</div>
   </div>`;
@@ -2956,10 +3364,11 @@ function renderIA(d) {
         <h2>Patrimônio futuro</h2>
         <span class="hint">faixa histórica P10–P90 ${tip("Repete os retornos diários históricos da carteira com os pesos atuais. A área vai do 10º ao 90º percentil; a linha é a mediana.")}</span>
       </div>
-      <div id="ia-projection-chart" class="ia-projection-chart" role="img" aria-label="Projeção do patrimônio em 3 e 6 meses"></div>
+      <div id="ia-projection-chart" class="ia-projection-chart" role="img" aria-label="Projeção do patrimônio em 1, 3 e 6 meses"></div>
     </div>` +
-    iaProjectionCard("Próximos 3 meses", (ai.projection || {})["90"]) +
-    iaProjectionCard("Próximos 6 meses", (ai.projection || {})["180"]);
+    iaProjectionCard("Próximo mês", (ai.projection || {})["30"], d.portfolio?.totals?.value_brl) +
+    iaProjectionCard("Próximos 3 meses", (ai.projection || {})["90"], d.portfolio?.totals?.value_brl) +
+    iaProjectionCard("Próximos 6 meses", (ai.projection || {})["180"], d.portfolio?.totals?.value_brl);
   renderIAChart(d);
 
   const held = (d.portfolio?.positions || []).filter((p) => p.class !== "cash" && d.assets[p.ticker]?.signal);
@@ -2978,7 +3387,7 @@ function renderIA(d) {
         const level = (label, value) =>
           `<div><span>${label}</span><b>${value != null ? money(value, unit) : "—"}</b></div>`;
         return `<tr>
-          <td>${tickerCell(p.ticker, p.name, p.class, d, a.synthetic)}</td>
+          <td>${tickerCell(p.ticker, p.name, p.class, d)}</td>
           <td>${iaAction(sig.action)}<div class="hint">${sig.confidence}% de confiança</div></td>
           <td class="ia-why"><b>${esc(sig.headline)}</b><ul>${iaReasons(sig.reasons, 3)}</ul></td>
           <td class="ia-levels-cell">${level("entrada", tr.entrada)}${level("stop", tr.stop)}${level("alvo", tr.alvo)}</td>
@@ -3026,7 +3435,7 @@ function renderIA(d) {
     </div>
     ${sig ? `
     <div class="ia-deep-top">
-      ${tickerCell(a.ticker, a.name, a.class, d, a.synthetic)}
+      ${tickerCell(a.ticker, a.name, a.class, d)}
       ${iaAction(sig.action)}<span class="hint">confiança ${sig.confidence}%</span>
     </div>
     <p class="ia-headline">${esc(sig.headline)}</p>
@@ -3644,7 +4053,21 @@ function activateView(view) {
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
 }
 
+/* Menu hambúrguer do celular: no desktop as abas ficam sempre à vista. */
+function setTabsMenu(open) {
+  document.body.classList.toggle("menu-open", open);
+  const toggle = $(".tabs-toggle");
+  if (!toggle) return;
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.setAttribute("aria-label", open ? "Fechar menu" : "Abrir menu");
+}
+
+function closeTabsMenu() {
+  if (document.body.classList.contains("menu-open")) setTabsMenu(false);
+}
+
 function setView(view) {
+  closeTabsMenu();
   activateView(view);
   if (!renderedViews.has(view)) renderView(view);
   const wanted = view === "home" ? "" : view === "ativos" ? assetHref(state.asset) : "#" + view;
@@ -3681,6 +4104,10 @@ function bindEvents() {
     if (state.combo.open && !ev.target.closest("#asset-picker")) closeCombo();
     if (state.ia.open && !ev.target.closest("#ia-asset-picker")) closeIaCombo();
     if (!ev.target.closest(".chart-config-wrap")) closeChartConfig();
+    if (!ev.target.closest(".top")) closeTabsMenu();
+
+    const tabsToggle = ev.target.closest(".tabs-toggle");
+    if (tabsToggle) return setTabsMenu(!document.body.classList.contains("menu-open"));
 
     const comboOpt = ev.target.closest("[data-combo-option]");
     if (comboOpt) {
@@ -3736,6 +4163,12 @@ function bindEvents() {
       renderIA(state.data);
       $("#ia-deep")?.scrollIntoView({ behavior: "smooth", block: "start" });
       return;
+    }
+
+    const theme = ev.target.closest("#data-theme-panel [data-theme]");
+    if (theme) {
+      saveLocalTheme(theme.dataset.theme);
+      return applyTheme(theme.dataset.theme);
     }
 
     const profile = ev.target.closest("[data-profile]");
@@ -3866,6 +4299,7 @@ function bindEvents() {
     const cell = ev.target.closest("#data-editor [data-field]");
     if (cell) return updateDataCell(cell);
     if (ev.target.id === "cfg-avg-price") return setAvgPriceVisible(ev.target.checked);
+    if (ev.target.id === "cfg-chart-legend") return setLegendVisible(ev.target.checked);
     if (ev.target.id === "scan-200") {
       state.filter.above200 = ev.target.checked;
       renderScanner(state.data);
@@ -3907,6 +4341,7 @@ function bindEvents() {
   });
 
   window.addEventListener("resize", () => {
+    if (window.innerWidth > 900) closeTabsMenu();
     chartInstance?.resize();
     breakdownChart?.resize();
     historyChart?.resize();
@@ -3988,6 +4423,10 @@ function bindEvents() {
       }
       if (ev.key === "Tab") return closeCombo();
     }
+    if (ev.key === "Escape" && document.body.classList.contains("menu-open")) {
+      ev.preventDefault();
+      return closeTabsMenu();
+    }
     if (ev.key === "Escape" && !$("#chart-config-menu")?.hidden) {
       ev.preventDefault();
       return closeChartConfig();
@@ -3995,6 +4434,10 @@ function bindEvents() {
     if (ev.key === "Escape" && document.body.classList.contains("chart-expanded")) {
       ev.preventDefault();
       return toggleChartExpand(false);
+    }
+    if (ev.key === "Escape" && chartClearMeasure?.()) {
+      ev.preventDefault();
+      return undefined;
     }
     if (ev.target.id === "chart-resizer" && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
       ev.preventDefault();
@@ -4070,6 +4513,9 @@ function applyPayload(d) {
 
 async function init() {
   const { view: routeView, asset: routeAsset } = parseRoute();
+  // O script inline do index.html já aplicou o tema antes da primeira pintura;
+  // aqui só sincronizamos o meta caso o localStorage esteja bloqueado.
+  applyTheme(localTheme() || currentTheme(), false);
   // Ativa a aba da URL antes do fetch: o skeleton exibido é o da tela pedida.
   activateView(routeView);
   try {
@@ -4079,6 +4525,7 @@ async function init() {
     state.asset = Object.keys(state.data.assets)[0];
     loadChartPrefs();
     loadIrPrefs();
+    applyIndicatorsOpen(state.indicatorsOpen);
     applyChartHeight();
     bindEvents();
 

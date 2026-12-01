@@ -139,8 +139,8 @@ def build(rows: list[dict], market: dict, ptax: float, returns: dict[str, pd.Ser
     # scenarios() espera uma série de preços: usa o equity sintético da carteira.
     equity = (1.0 + port_returns.fillna(0.0)).cumprod()
 
-    # Projeção da carteira em 3 e 6 meses: mesma distribuição histórica, prazos maiores.
-    projection = analytics.horizon_cards(analytics.scenarios(equity, (90, 180)), total_value)
+    # Projeção da carteira em 1, 3 e 6 meses: mesma distribuição histórica, prazos maiores.
+    projection = analytics.horizon_cards(analytics.scenarios(equity, (30, 90, 180)), total_value)
 
     allocation = _allocation(positions, "class")
     by_asset = _allocation(positions, "ticker")

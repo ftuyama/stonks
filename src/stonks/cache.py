@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 
 from .config import CACHE
@@ -26,4 +28,9 @@ def read(key: str, ttl: int) -> dict | None:
 
 
 def write(key: str, payload: dict) -> None:
-    _path(key).write_text(json.dumps(payload, separators=(",", ":")))
+    # Build e leitura da Binance rodam em paralelo e podem gravar a mesma chave:
+    # `os.replace` garante que ninguém leia um JSON pela metade.
+    path = _path(key)
+    tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(payload, separators=(",", ":")))
+    os.replace(tmp, path)

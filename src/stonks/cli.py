@@ -14,7 +14,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import build as builder
-from . import ir, narrative, portfolio
+from . import ir, narrative, portfolio, sources
 from .config import DATA, WEB, load_env
 
 _BUILD_LOCK = threading.Lock()
@@ -36,39 +36,106 @@ _LOADING_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>stonks · preparando os dados</title>
 <style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center;
-         background: #0b0e13; color: #e6e9ef; color-scheme: dark;
-         font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  .box { display: grid; gap: 14px; justify-items: center; padding: 32px; text-align: center; }
-  .ring { width: 42px; height: 42px; border-radius: 50%;
-          border: 3px solid #1e2631; border-top-color: #4cc2ff; animation: spin .8s linear infinite; }
-  h1 { margin: 0; font-size: 17px; font-weight: 600; }
-  p { margin: 0; color: #93a0b4; font-variant-numeric: tabular-nums; }
-  .err { color: #ff8a8a; max-width: 46ch; }
-  @keyframes spin { to { transform: rotate(360deg); } }
+         background:
+           radial-gradient(620px 420px at 50% 38%, rgba(125, 211, 252, .10), transparent 70%),
+           #07080b;
+         color: #b6c8dd;
+         font: 13px/1.6 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
+  body::after {
+    content: ""; position: fixed; inset: 0; z-index: 9; pointer-events: none;
+    background: repeating-linear-gradient(0deg, rgba(190, 225, 255, .03) 0 1px, transparent 1px 3px);
+  }
+  .box { width: min(360px, calc(100vw - 64px)); display: grid; gap: 18px; }
+  .head { display: grid; gap: 8px; }
+  .eyebrow { font-size: 10px; letter-spacing: .32em; color: #7dd3fc;
+             text-shadow: 0 0 12px rgba(125, 211, 252, .45); }
+  h1 { margin: 0; font-size: 15px; font-weight: 500; letter-spacing: .16em;
+       text-transform: uppercase; color: #e8f4ff;
+       text-shadow: 0 0 14px rgba(125, 211, 252, .28); }
+  .row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+         margin-bottom: 9px; font-size: 11px; letter-spacing: .1em;
+         text-transform: uppercase; color: #7f97b2; }
+  .phase { display: inline-flex; align-items: center; gap: 6px; }
+  .cursor { width: 6px; height: 10px; background: #7dd3fc; animation: blink 1.1s steps(1) infinite; }
+  .row .pct { color: #d6ecff; letter-spacing: .04em; }
+  .row .pct:not(:empty)::before { content: "["; }
+  .row .pct:not(:empty)::after { content: "]"; }
+  .blocks { display: flex; gap: 2px; padding: 4px; border: 1px solid #2b4260;
+            border-radius: 2px; background: #070c13;
+            box-shadow: 0 0 0 3px rgba(125, 211, 252, .04), inset 0 0 20px rgba(56, 189, 248, .08); }
+  .blocks i { flex: 1; height: 14px; border-radius: 1px; background: #101a26;
+              transition: background .25s ease, box-shadow .25s ease, opacity .25s ease;
+              transition-delay: calc(var(--i) * 12ms); }
+  .blocks i.on { background: linear-gradient(180deg, #bde9ff, #38bdf8);
+                 box-shadow: 0 0 9px rgba(125, 211, 252, .5); }
+  .blocks.idle i { background: linear-gradient(180deg, #bde9ff, #38bdf8);
+                   opacity: .14; animation: wave 1.5s ease-in-out infinite;
+                   animation-delay: calc(var(--i) * 60ms); }
+  .blocks.error i.on { background: linear-gradient(180deg, #fecaca, #f87171);
+                       box-shadow: 0 0 9px rgba(248, 113, 113, .4); }
+  p { margin: 0; min-height: 1.5em; font-size: 11px; letter-spacing: .08em;
+      color: #5b7184; }
+  p.err { max-width: 46ch; color: #fca5a5; font-size: 12px; }
+  @keyframes wave { 0%, 100% { opacity: .14; } 45% { opacity: .9; } }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    .blocks i { transition: none; }
+    .blocks.idle i { opacity: .5; animation: none; }
+    .cursor { animation: none; }
+  }
 </style>
 <div class="box">
-  <div class="ring"></div>
-  <h1>Preparando os dados</h1>
-  <p id="phase">iniciando…</p>
+  <div class="head">
+    <span class="eyebrow">STONKS</span>
+    <h1>Preparando os dados</h1>
+  </div>
+  <div>
+    <div class="row">
+      <span class="phase"><span id="phase">iniciando…</span><i class="cursor" aria-hidden="true"></i></span>
+      <span class="pct" id="pct"></span>
+    </div>
+    <div class="blocks idle" id="blocks" aria-hidden="true"></div>
+  </div>
   <p id="detail"></p>
 </div>
 <script>
   const phase = document.getElementById("phase");
+  const pct = document.getElementById("pct");
+  const blocks = document.getElementById("blocks");
   const detail = document.getElementById("detail");
+  const TOTAL_BLOCKS = 18;
+  blocks.innerHTML = Array.from({ length: TOTAL_BLOCKS }, (_, i) => `<i style="--i:${i}"></i>`).join("");
+  const cells = [...blocks.children];
   async function poll() {
     try {
       const s = await (await fetch("/api/status", { cache: "no-store" })).json();
       if (s.ready) return location.reload();
       if (s.error) {
         phase.textContent = "Falha ao gerar os dados";
+        pct.textContent = "";
+        blocks.classList.remove("idle");
+        blocks.classList.add("error");
+        cells.forEach((cell) => cell.classList.add("on"));
         detail.className = "err";
         detail.textContent = s.error;
         return;
       }
       phase.textContent = s.label;
-      detail.textContent = [s.total ? `${s.done}/${s.total}` : "", `${s.elapsed.toFixed(1)} s`]
-        .filter(Boolean).join(" · ");
+      detail.textContent = `${s.elapsed.toFixed(1).replace(".", ",")} s`;
+      if (s.total > 0) {
+        const ratio = Math.min(s.done / s.total, 1);
+        const filled = Math.round(ratio * TOTAL_BLOCKS);
+        blocks.classList.remove("idle");
+        cells.forEach((cell, i) => cell.classList.toggle("on", i < filled));
+        pct.textContent = `${Math.round(ratio * 100)}%`;
+      } else {
+        blocks.classList.add("idle");
+        cells.forEach((cell) => cell.classList.remove("on"));
+        pct.textContent = "";
+      }
     } catch (_) {}
     setTimeout(poll, 300);
   }
@@ -186,6 +253,46 @@ class _Boot:
             }
 
 
+class _Binance:
+    """Conta Binance fora do build: o boot não espera a API assinada terminar."""
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self._lock = threading.Lock()
+        self._account: dict | None = None
+        self._error: str | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self.source != "live":
+            return
+        with self._lock:
+            if self._thread is not None:
+                return
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            account = sources.binance_account(sources.meta("live")["ptax"])
+        except Exception as exc:
+            with self._lock:
+                self._error = str(exc)[:300]
+            return
+        with self._lock:
+            self._account = account
+
+    def snapshot(self) -> dict:
+        if self.source != "live":
+            return {"status": "ready", "account": sources.binance_offline()}
+        with self._lock:
+            if self._account is not None:
+                return {"status": "ready", "account": self._account}
+            if self._error is not None:
+                return {"status": "error", "error": self._error}
+            return {"status": "loading"}
+
+
 def _source(args) -> str:
     load_env()
     source = "live" if args.live else os.environ.get("STONKS_SOURCE", "mock").strip().lower()
@@ -201,9 +308,17 @@ def _generate(
     progress=None,
     profile: str = portfolio.DEFAULT_PROFILE,
     use_llm: bool = False,
+    with_binance: bool = True,
 ) -> dict:
     with _BUILD_LOCK:
-        payload = builder.build(source, positions, progress, profile=profile, use_llm=use_llm)
+        payload = builder.build(
+            source,
+            positions,
+            progress,
+            profile=profile,
+            use_llm=use_llm,
+            with_binance=with_binance,
+        )
         if persist:
             if progress:
                 progress("gravando", 0, 0)
@@ -218,7 +333,9 @@ def _summary(source: str, payload: dict) -> None:
     print(f"-> {WEB / 'data.json'}")
 
 
-def _generate_tracked(source: str, loader: _Loader, mirror=None, use_llm: bool = False) -> dict:
+def _generate_tracked(
+    source: str, loader: _Loader, mirror=None, use_llm: bool = False, with_binance: bool = True
+) -> dict:
     def report(phase: str, done: int = 0, total: int = 0) -> None:
         loader.update(phase, done, total)
         if mirror:
@@ -226,7 +343,9 @@ def _generate_tracked(source: str, loader: _Loader, mirror=None, use_llm: bool =
 
     loader.start()
     try:
-        payload = _generate(source, progress=report, use_llm=use_llm)
+        payload = _generate(
+            source, progress=report, use_llm=use_llm, with_binance=with_binance
+        )
     except BaseException:
         loader.stop(ok=False)
         raise
@@ -248,11 +367,12 @@ def cmd_build(args) -> None:
 def cmd_serve(args) -> None:
     source = _source(args)
     boot = _Boot()
-    handler = partial(_Handler, directory=str(WEB), source=source, boot=boot)
+    binance = _Binance(source)
+    handler = partial(_Handler, directory=str(WEB), source=source, boot=boot, binance=binance)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as httpd:
         url = f"http://127.0.0.1:{args.port}/"
         print(f"servindo {url}  (Ctrl+C para parar)")
-        threading.Thread(target=_boot_build, args=(source, boot), daemon=True).start()
+        threading.Thread(target=_boot_build, args=(source, boot, binance), daemon=True).start()
         if args.watch:
             threading.Thread(target=_watch, args=(source,), daemon=True).start()
         if not args.no_open:
@@ -260,10 +380,15 @@ def cmd_serve(args) -> None:
         httpd.serve_forever()
 
 
-def _boot_build(source: str, boot: _Boot) -> None:
-    """Gera os dados em segundo plano: o servidor já responde o loader enquanto isso."""
+def _boot_build(source: str, boot: _Boot, binance: _Binance) -> None:
+    """Gera os dados em segundo plano: o servidor já responde o loader enquanto isso.
+
+    A conta Binance é lida no mesmo instante, fora do build: a aba dela espera só a
+    própria API, sem atrasar o restante do painel.
+    """
+    binance.start()
     try:
-        payload = _generate_tracked(source, _Loader(), mirror=boot.update)
+        payload = _generate_tracked(source, _Loader(), mirror=boot.update, with_binance=False)
     except Exception as exc:
         boot.fail(str(exc)[:300])
         print(f"falha ao gerar os dados: {exc}", file=sys.stderr)
@@ -286,15 +411,18 @@ def _watch(source: str) -> None:
 class _Handler(SimpleHTTPRequestHandler):
     """Estáticos de web/ + API local que recalcula a carteira editada no navegador."""
 
-    def __init__(self, *args, source: str = "mock", boot: _Boot, **kwargs):
+    def __init__(self, *args, source: str = "mock", boot: _Boot, binance: _Binance, **kwargs):
         self.source = source
         self.boot = boot
+        self.binance = binance
         super().__init__(*args, **kwargs)
 
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/api/status":
             return self._send_json(200, self.boot.snapshot())
+        if parsed.path == "/api/binance":
+            return self._send_json(200, self.binance.snapshot())
         if not self.boot.ready:
             if parsed.path in ("/", "/index.html"):
                 return self._send_html(200, _LOADING_PAGE)
@@ -324,7 +452,14 @@ class _Handler(SimpleHTTPRequestHandler):
             use_llm = body.get("llm", False)
             if not isinstance(use_llm, bool):
                 raise ValueError("llm deve ser booleano")
-            payload = _generate(self.source, rows, persist=False, profile=profile, use_llm=use_llm)
+            payload = _generate(
+                self.source,
+                rows,
+                persist=False,
+                profile=profile,
+                use_llm=use_llm,
+                with_binance=False,
+            )
         except ValueError as exc:
             return self._send_json(400, {"error": str(exc)})
         except Exception as exc:  # build pode falhar em fonte externa

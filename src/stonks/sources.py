@@ -483,6 +483,18 @@ def _binance_price(asset: str, prices: dict[str, float]) -> float | None:
     return prices.get(f"{asset}USDT")
 
 
+def binance_offline() -> dict:
+    """Fora do modo live não há conta: o painel mostra o aviso em vez de esperar."""
+    return _binance_error(
+        "A conta Binance é lida apenas no modo ao vivo (--live).", configured=False
+    )
+
+
+def binance_pending() -> dict:
+    """Placeholder enquanto a leitura assinada roda em segundo plano no `serve`."""
+    return {"ok": False, "configured": None, "pending": True, "reason": None, "assets": []}
+
+
 def _binance_error(
     reason: str,
     configured: bool,
@@ -592,7 +604,7 @@ def _binance_avg_price(
     nesses casos o custo cobre só a parcela negociada. Também há o limite de
     1.000 trades por par.
     """
-    events: list[tuple[int, float, float, bool]] = []
+    pairs: list[tuple[str, dict, bool, float]] = []
     for symbol, info in symbols.items():
         holds_base, holds_quote = info["base"] == asset, info["quote"] == asset
         # Restringe os pares para não consultar centenas de mercados sem negociação.
@@ -607,10 +619,20 @@ def _binance_avg_price(
         quote_rate = _usdt_rate(info["quote"], prices, ptax)
         if quote_rate is None:
             continue
+        pairs.append((symbol, info, holds_base, quote_rate))
+
+    # Cada par é uma requisição assinada: em série, uma carteira grande passa de
+    # dezenas de segundos. O pool é pequeno para não estourar o weight da API.
+    def fetch(pair: tuple[str, dict, bool, float]) -> list[dict]:
         try:
-            trades = _binance_trades(symbol, key, secret)
+            return _binance_trades(pair[0], key, secret)
         except Exception:
-            continue
+            return []
+
+    events: list[tuple[int, float, float, bool]] = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        batches = list(pool.map(fetch, pairs))
+    for (_, info, holds_base, quote_rate), trades in zip(pairs, batches):
         for t in trades:
             value = float(t["quoteQty"]) * quote_rate
             fee = float(t["commission"])

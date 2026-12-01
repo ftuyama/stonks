@@ -39,6 +39,7 @@ def build(
     progress=None,
     profile: str = portfolio.DEFAULT_PROFILE,
     use_llm: bool = False,
+    with_binance: bool = True,
 ) -> schema.Payload:
     """Monta o payload. `progress(fase, feito, total)` alimenta o loader do terminal."""
     report = progress or (lambda _phase, _done, _total: None)
@@ -46,7 +47,6 @@ def build(
     universe = load_universe()
     report("universo", len(universe), len(universe))
     positions = portfolio.load_positions() if positions is None else positions
-    meta = sources.meta(source)
 
     tickers: list[str] = []
     for item in [*positions, *universe]:
@@ -57,7 +57,11 @@ def build(
     classes = {item["ticker"]: item["class"] for item in [*universe, *positions]}
     equity_tickers = [t for t in tickers if classes.get(t) != "moeda"]
 
-    frames = _fetch_candles(tickers, source, classes, report)
+    # PTAX e Fear & Greed não dependem das cotações: buscam junto com elas.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        meta_pending = pool.submit(sources.meta, source)
+        frames = _fetch_candles(tickers, source, classes, report)
+        meta = meta_pending.result()
     etf_tickers = {item["ticker"] for item in universe if item["class"] == "etf"}
     fund_tickers = [t for t in equity_tickers if not sources.is_crypto(t)]
     funds = sources.fundamentals(
@@ -99,18 +103,15 @@ def build(
             }
 
     wallet = portfolio.build(positions, market, meta["ptax"], returns)
-    if source == "live":
+    if source != "live":
+        account = sources.binance_offline()
+    elif with_binance:
         report("binance", 0, 0)
-    account = (
-        sources.binance_account(meta["ptax"])
-        if source == "live"
-        else {
-            "ok": False,
-            "configured": False,
-            "assets": [],
-            "reason": "A conta Binance é lida apenas no modo ao vivo (--live).",
-        }
-    )
+        account = sources.binance_account(meta["ptax"])
+    else:
+        # A API assinada é lenta: o `serve` a lê em segundo plano e a aba busca
+        # o resultado em /api/binance, sem segurar o resto do painel.
+        account = sources.binance_pending()
     assets = {}
     held = {p["ticker"]: p for p in wallet["positions"]}
     signals_by_ticker: dict[str, dict] = {}

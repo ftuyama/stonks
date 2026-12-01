@@ -3,8 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#08090c">
+  <meta name="theme-color" id="theme-color" content="#08090c">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <script>
+    // Aplica o tema salvo antes do CSS pintar, para não piscar o escuro ao abrir.
+    (function () {
+      var colors = { dark: "#08090c", light: "#f5f6f8", matrix: "#000000", claude: "#1f1e1d", tokyo: "#1a1b26" };
+      var theme = "dark";
+      try {
+        var saved = localStorage.getItem("stonks.theme.v1");
+        if (saved && colors[saved]) theme = saved;
+      } catch (e) { /* modo privado sem localStorage */ }
+      document.documentElement.dataset.theme = theme;
+      document.querySelector('meta[name="theme-color"]').setAttribute("content", colors[theme]);
+    })();
+  </script>
   <title>Stonks</title>
   <link rel="stylesheet" href="theme.css">
   <script src="app.js" defer></script>
@@ -15,13 +28,24 @@
 
   <header class="top">
     <div class="top-inner">
-      <a class="brand" href="#home" aria-label="Página inicial do Stonks">
-        <span class="glyph"></span>
-        <span class="wordmark">STONKS</span>
-        <span class="badge" id="source-badge">—</span>
-      </a>
+      <div class="top-bar">
+        <a class="brand" href="#home" aria-label="Página inicial do Stonks">
+          <span class="glyph"></span>
+          <span class="wordmark">STONKS</span>
+          <span class="badge" id="source-badge" hidden>—</span>
+        </a>
 
-      <nav class="tabs" role="tablist" aria-label="Seções do painel">
+        <button class="tabs-toggle" type="button" aria-controls="tabs" aria-expanded="false" aria-label="Abrir menu">
+          <svg class="icon-menu" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+          </svg>
+          <svg class="icon-close" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+
+      <nav class="tabs" id="tabs" role="tablist" aria-label="Seções do painel">
         <button role="tab" id="tab-carteira" aria-controls="view-carteira" aria-selected="false" data-view="carteira">
           <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
             <rect x="1.5" y="3.5" width="13" height="10" rx="2.5"/>
@@ -50,6 +74,22 @@
           </svg>
           Scanner
         </button>
+        <button role="tab" id="tab-ia" aria-controls="view-ia" aria-selected="false" tabindex="-1" data-view="ia">
+          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+            <path d="M8 1.6 9.7 6 14 7.7 9.7 9.4 8 13.8 6.3 9.4 2 7.7 6.3 6Z"/>
+            <path d="M12.7 11.2 13.3 12.9 15 13.5 13.3 14.1 12.7 15.8 12.1 14.1 10.4 13.5 12.1 12.9Z"/>
+          </svg>
+          IA
+        </button>
+        <span class="tabs-sep" aria-hidden="true"></span>
+        <button role="tab" id="tab-dados" aria-controls="view-dados" aria-selected="false" tabindex="-1" data-view="dados">
+          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <ellipse cx="8" cy="3.7" rx="5.4" ry="2"/>
+            <path d="M2.6 3.7v8.6c0 1.1 2.4 2 5.4 2s5.4-.9 5.4-2V3.7"/>
+            <path d="M2.6 8c0 1.1 2.4 2 5.4 2s5.4-.9 5.4-2"/>
+          </svg>
+          Dados
+        </button>
         <button role="tab" id="tab-ir" aria-controls="view-ir" aria-selected="false" tabindex="-1" data-view="ir">
           <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
             <path d="M3 1.5h6.5L13 5v9.5H3z"/>
@@ -59,21 +99,6 @@
             <circle cx="8.9" cy="10.4" r="1.1"/>
           </svg>
           IR
-        </button>
-        <button role="tab" id="tab-ia" aria-controls="view-ia" aria-selected="false" tabindex="-1" data-view="ia">
-          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
-            <path d="M8 1.6 9.7 6 14 7.7 9.7 9.4 8 13.8 6.3 9.4 2 7.7 6.3 6Z"/>
-            <path d="M12.7 11.2 13.3 12.9 15 13.5 13.3 14.1 12.7 15.8 12.1 14.1 10.4 13.5 12.1 12.9Z"/>
-          </svg>
-          IA
-        </button>
-        <button role="tab" id="tab-dados" aria-controls="view-dados" aria-selected="false" tabindex="-1" data-view="dados">
-          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-            <ellipse cx="8" cy="3.7" rx="5.4" ry="2"/>
-            <path d="M2.6 3.7v8.6c0 1.1 2.4 2 5.4 2s5.4-.9 5.4-2V3.7"/>
-            <path d="M2.6 8c0 1.1 2.4 2 5.4 2s5.4-.9 5.4-2"/>
-          </svg>
-          Dados
         </button>
       </nav>
     </div>
@@ -260,7 +285,7 @@
           </span>
           <div class="note-copy">
             <h2>Privado por padrão</h2>
-            <p>O modo simulado funciona sem rede. No modo <code>--live</code>, só APIs públicas (Yahoo, Binance, BCB) e, se você configurar, a Binance com chave de leitura. Sem cadastro, sem telemetria. Nada aqui é recomendação de investimento.</p>
+            <p>Roda 100% local. No modo <code>--live</code>, busca apenas em APIs públicas (Yahoo, Binance, BCB) e, se você configurar, na Binance com chave de leitura. Sem cadastro, sem telemetria. Nada aqui é recomendação de investimento.</p>
           </div>
           <button class="btn primary landing-cta note-cta" data-view="carteira">
             <svg class="cta-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
@@ -296,18 +321,18 @@
             </div>
           </div>
         </div>
+        <div class="panel" id="portfolio-detail">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk-grid sk-grid-3">
+              <div class="sk"></div><div class="sk"></div><div class="sk"></div>
+            </div>
+          </div>
+        </div>
         <div class="panel" id="portfolio-history">
           <div data-skeleton>
             <div class="sk sk-title"></div>
             <div class="sk sk-chart"></div>
-          </div>
-        </div>
-        <div class="panel" id="portfolio-detail">
-          <div data-skeleton>
-            <div class="sk sk-title"></div>
-            <div class="sk-grid">
-              <div class="sk"></div><div class="sk"></div><div class="sk"></div><div class="sk"></div>
-            </div>
           </div>
         </div>
         <div class="panel" id="port-scenarios">
@@ -359,8 +384,6 @@
           <div class="panel-title chart-title">
             <div>
               <h2>Preço</h2>
-              <span class="chart-source" id="chart-source" hidden title="A cotação ao vivo falhou e o build usou preços simulados">dados simulados</span>
-              <span class="chart-avg" id="chart-avg" hidden title="Preço médio da posição e distância até a última cotação"></span>
             </div>
             <div class="chart-tools">
               <div class="seg periods" role="group" aria-label="Intervalo dos candles">
@@ -409,6 +432,11 @@
                       <i class="pm-swatch" aria-hidden="true"></i>
                       <span>Preço médio</span>
                     </label>
+                    <label class="chart-config-row">
+                      <input type="checkbox" id="cfg-chart-legend">
+                      <i class="lg-swatch" aria-hidden="true"></i>
+                      <span>Legenda do cursor</span>
+                    </label>
                   </div>
                 </span>
               </div>
@@ -416,8 +444,9 @@
           </div>
           <div class="chart-indicators" id="chart-indicators-row">
             <div class="ind-toggles" id="indicator-toggles" role="group" aria-label="Indicadores do gráfico"></div>
-            <span class="chart-hint"><span class="q" data-tip="faixa P10–P90 · arraste o gráfico para mover · arraste o eixo para escalar · duplo clique reseta" tabindex="0">?</span></span>
+            <span class="chart-hint"><span class="q" data-tip="faixa P10–P90 · arraste o gráfico para mover · arraste o eixo para escalar · Shift + arraste mede a variação · duplo clique reseta" tabindex="0">?</span></span>
           </div>
+          <div class="chart-legend" id="chart-legend" aria-live="off" hidden></div>
           <div id="asset-chart" class="asset-chart" role="img">
             <div data-skeleton><div class="sk sk-chart" style="height:340px"></div></div>
           </div>
@@ -511,6 +540,12 @@
           </div>
         </div>
         <div class="panel" id="data-llm-panel">
+          <div data-skeleton>
+            <div class="sk sk-title"></div>
+            <div class="sk sk-block"></div>
+          </div>
+        </div>
+        <div class="panel" id="data-theme-panel">
           <div data-skeleton>
             <div class="sk sk-title"></div>
             <div class="sk sk-block"></div>

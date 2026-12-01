@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from stonks import sources
 
 
@@ -37,3 +39,22 @@ def test_live_intraday_cai_no_mock_com_marca_sintetica(monkeypatch):
 
     assert df.attrs["synthetic"] is True
     assert gravados == []
+
+
+def test_custo_medio_binance_soma_pares_buscados_em_paralelo(monkeypatch):
+    symbols = {
+        "BTCUSDT": {"base": "BTC", "quote": "USDT"},
+        "BTCBRL": {"base": "BTC", "quote": "BRL"},
+    }
+    trades = {
+        "BTCUSDT": [{"time": 1, "qty": "1", "quoteQty": "100", "isBuyer": True,
+                     "commission": "0", "commissionAsset": "USDT"}],
+        "BTCBRL": [{"time": 2, "qty": "1", "quoteQty": "500", "isBuyer": True,
+                    "commission": "0", "commissionAsset": "BRL"}],
+    }
+    monkeypatch.setattr(sources, "_binance_trades", lambda symbol, *_a: trades[symbol])
+
+    # 1 BTC por 100 USDT + 1 BTC por 500 BRL (PTAX 5 → 100 USDT): custo médio 100.
+    avg = sources._binance_avg_price("BTC", symbols, {"BTCUSDT": 100.0}, 5.0, "k", "s")
+
+    assert avg == pytest.approx(100.0)

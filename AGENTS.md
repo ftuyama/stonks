@@ -37,13 +37,14 @@ pull requests; não amplie a matriz nem adicione etapas sem pedido explícito.
 - `src/stonks/analytics.py` — indicadores, regime, score, cenários
 - `src/stonks/portfolio.py` — posições, P&L, alocação, risco
 - `src/stonks/build.py` — monta o payload de `web/data.json`
-- `src/stonks/cli.py` — `build` | `serve`; APIs locais `GET/POST /api/portfolio` (aba Dados)
-  e `POST /api/ir` (aba IR)
+- `src/stonks/cli.py` — `build` | `serve`; APIs locais `GET/POST /api/portfolio` (aba Dados),
+  `GET /api/binance` (conta Binance lida fora do build) e `POST /api/ir` (aba IR)
 - `src/stonks/ir.py` — leitura de `.xlsx`/`.csv` da B3, preço médio, isenção e DARF
 - `src/stonks/schema.py` — contrato do payload e sanitização (NaN → `null`)
 - `src/stonks/config.py` — paths e leitura manual do `.env`
 - `src/stonks/cache.py` — cache dos JSONs em `data/cache/` (TTL 1 h)
 - `tests/` — suíte mínima (contrato, P&L, proveniência, mock determinístico)
+- `tools/macos/` — `main.swift` + `make-app.sh` que geram o `Stonks.app` (ícone no Dock)
 - `web/` — `index.html`, `theme.css`, `app.js`; `app.js` concentra a UI
 - `data/` — `universe.csv` é entrada editável; `cache/`, `web/data.json` e
   `web/series/<TICKER>.json` são gerados (um arquivo de velas por ativo, baixado sob
