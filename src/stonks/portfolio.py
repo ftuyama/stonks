@@ -9,8 +9,8 @@ import pandas as pd
 
 from . import analytics
 
-CLASSES = {"acao", "etf", "crypto", "cash"}
-CLASS_NAMES = {"acao": "Ações", "etf": "ETFs", "crypto": "Cripto", "cash": "Caixa"}
+CLASSES = {"acao", "etf", "fii", "crypto", "cash"}
+CLASS_NAMES = {"acao": "Ações", "etf": "ETFs", "fii": "FIIs", "crypto": "Cripto", "cash": "Caixa"}
 CURRENCIES = {"BRL", "USDT"}
 PROFILES = ("conservador", "moderado", "agressivo")
 DEFAULT_PROFILE = "moderado"

@@ -471,6 +471,17 @@
                       <i class="lg-swatch" aria-hidden="true"></i>
                       <span>Legenda do cursor</span>
                     </label>
+                    <div class="chart-config-field">
+                      <div class="chart-config-slider-head">
+                        <span class="chart-config-label" id="cfg-scale-label">Sensibilidade da escala</span>
+                        <span class="chart-config-value" id="cfg-scale-value">Baixa</span>
+                      </div>
+                      <input type="range" id="cfg-scale-sensitivity" min="0" max="100" step="1" aria-labelledby="cfg-scale-label">
+                      <div class="chart-config-scale" aria-hidden="true">
+                        <span>Menos</span>
+                        <span>Mais</span>
+                      </div>
+                    </div>
                   </div>
                 </span>
               </div>
@@ -478,7 +489,7 @@
           </div>
           <div class="chart-indicators" id="chart-indicators-row">
             <div class="ind-toggles" id="indicator-toggles" role="group" aria-label="Indicadores do gráfico"></div>
-            <span class="chart-hint"><span class="q" data-tip="faixa P10–P90 · arraste o gráfico para mover · arraste o eixo para escalar · Shift + arraste mede a variação · duplo clique reseta" tabindex="0">?</span></span>
+            <span class="chart-hint"><span class="q" data-tip="faixa P10–P90 · arraste o gráfico para mover · arraste o eixo para escalar · duplo clique no eixo reajusta a escala vertical · Shift + arraste mede a variação, inclusive no futuro · Ctrl + H cria uma linha horizontal" tabindex="0">?</span></span>
           </div>
           <div class="chart-legend" id="chart-legend" aria-live="off" hidden></div>
           <div id="asset-chart" class="asset-chart" role="img">
@@ -559,6 +570,7 @@
       </section>
 
       <section id="view-dados" class="view" role="tabpanel" aria-labelledby="tab-dados" tabindex="0">
+        <div id="data-trades-panel"></div>
         <div class="panel" id="data-editor">
           <div data-skeleton>
             <div class="sk sk-title"></div>

@@ -408,6 +408,21 @@ def _watch(source: str) -> None:
             _build(source)
 
 
+def _decode_upload(body: dict) -> tuple[bytes, str]:
+    """Decodifica o arquivo enviado em base64 e valida o limite de tamanho."""
+    encoded = body.get("data")
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("arquivo não enviado")
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except Exception:
+        raise ValueError("conteúdo do arquivo inválido") from None
+    if len(content) > 8_000_000:
+        raise ValueError("arquivo grande demais (limite de 8 MB)")
+    filename = body.get("filename")
+    return content, filename if isinstance(filename, str) else ""
+
+
 class _Handler(SimpleHTTPRequestHandler):
     """Estáticos de web/ + API local que recalcula a carteira editada no navegador."""
 
@@ -443,6 +458,8 @@ class _Handler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/ir":
             return self._post_ir()
+        if path == "/api/trades":
+            return self._post_trades()
         if path != "/api/portfolio":
             return self._send_json(404, {"error": "rota não encontrada"})
         try:
@@ -476,31 +493,30 @@ class _Handler(SimpleHTTPRequestHandler):
     def _post_ir(self) -> None:
         try:
             body = self._read_json(limit=12_000_000)
-            encoded = body.get("data")
-            if not isinstance(encoded, str) or not encoded:
-                raise ValueError("arquivo não enviado")
-            try:
-                content = base64.b64decode(encoded, validate=True)
-            except Exception:
-                raise ValueError("conteúdo do arquivo inválido") from None
-            if len(content) > 8_000_000:
-                raise ValueError("arquivo grande demais (limite de 8 MB)")
             types = body.get("types") or {}
             losses = body.get("losses") or {}
             if not isinstance(types, dict) or not isinstance(losses, dict):
                 raise ValueError("ajustes inválidos")
-            filename = body.get("filename")
-            report = ir.analyze(
-                content,
-                filename if isinstance(filename, str) else "",
-                types,
-                losses,
-            )
+            if "trades" in body:
+                report = ir.analyze_trades(body.get("trades"), types, losses)
+            else:
+                content, filename = _decode_upload(body)
+                report = ir.analyze(content, filename, types, losses)
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            return self._send_json(500, {"error": f"falha ao ler as negociações: {str(exc)[:300]}"})
+        self._send_json(200, report)
+
+    def _post_trades(self) -> None:
+        try:
+            content, filename = _decode_upload(self._read_json(limit=12_000_000))
+            out = ir.parse_trades(content, filename)
         except ValueError as exc:
             return self._send_json(400, {"error": str(exc)})
         except Exception as exc:
             return self._send_json(500, {"error": f"falha ao ler o arquivo: {str(exc)[:300]}"})
-        self._send_json(200, report)
+        self._send_json(200, out)
 
     def _intraday(self, parsed) -> None:
         ticker = (parse_qs(parsed.query).get("ticker") or [""])[0].upper()

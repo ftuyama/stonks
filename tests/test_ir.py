@@ -425,3 +425,43 @@ def test_ticker_11_desconhecido_avisa_para_conferir_o_tipo():
     ])
     assert report["assets"][0]["type"] == "fii"
     assert any("tratados como FII" in warning for warning in report["warnings"])
+
+
+def test_negociacoes_normalizadas_reproduzem_o_relatorio():
+    rows = [
+        trade("02/01/2026", "Compra", "B3SA3", 100, 10),
+        trade("02/02/2026", "Venda", "B3SA3", 40, 20),
+    ]
+    original = run(rows)
+    parsed = ir.parse_trades(export(rows), "negociacao.csv")
+    assert parsed["trades"][0] == {
+        "date": "2026-01-02",
+        "side": "compra",
+        "ticker": "B3SA3",
+        "qty": 100.0,
+        "price": 10.0,
+        "market": "Mercado à Vista",
+        "broker": "NU",
+    }
+    report = ir.analyze_trades(parsed["trades"])
+    assert report["summary"] == original["summary"]
+    assert report["assets"][0]["qty"] == 60.0
+    assert report["assets"][0]["avg_price"] == 10.0
+
+
+def test_negociacoes_salvas_mantem_preco_medio_da_posicao():
+    trades = [
+        {"date": "2026-01-02", "side": "compra", "ticker": "B3SA3", "qty": 100, "price": 10},
+        {"date": "2026-02-02", "side": "compra", "ticker": "B3SA3", "qty": 100, "price": 20},
+    ]
+    report = ir.analyze_trades(trades)
+    asset = report["assets"][0]
+    assert asset["qty"] == 200.0
+    assert asset["avg_price"] == 15.0
+
+
+def test_negociacoes_salvas_invalidas_sao_recusadas():
+    with pytest.raises(ir.IRFileError):
+        ir.analyze_trades([
+            {"date": "2026-01-02", "side": "compra", "ticker": "", "qty": 1, "price": 1},
+        ])

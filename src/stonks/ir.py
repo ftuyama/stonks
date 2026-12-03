@@ -11,6 +11,7 @@ from __future__ import annotations
 import calendar
 import csv
 import io
+import math
 import re
 import unicodedata
 import zipfile
@@ -92,10 +93,58 @@ def analyze(
     if not trades:
         raise IRFileError("nenhuma negociação encontrada no arquivo")
 
+    name = (filename or "negociações").replace("\\", "/").rsplit("/", 1)[-1][:120]
+    report = _build_report(trades, types, losses)
+    report["file"] = _file_meta(name, trades, skipped)
+    report["warnings"] = warnings + report["warnings"]
+    return report
+
+
+def parse_trades(content: bytes, filename: str = "") -> dict:
+    """Lê a exportação e devolve as negociações normalizadas, sem apurar imposto.
+
+    É o que a aba Dados salva no navegador para reaproveitar na apuração do IR.
+    """
+    if not content:
+        raise IRFileError("o arquivo está vazio")
+    trades, warnings, skipped = _parse(content, filename)
+    if not trades:
+        raise IRFileError("nenhuma negociação encontrada no arquivo")
+    return {
+        "trades": [_trade_dict(trade) for trade in trades],
+        "warnings": warnings,
+        "skipped": skipped,
+    }
+
+
+def analyze_trades(
+    trades: list[dict],
+    types: dict[str, str] | None = None,
+    losses: dict[str, float] | None = None,
+    name: str = "negociações salvas",
+) -> dict:
+    """Apura o imposto a partir das negociações já normalizadas e salvas."""
+    parsed = _json_trades(trades)
+    if not parsed:
+        raise IRFileError("nenhuma negociação válida")
+    report = _build_report(parsed, types, losses)
+    report["file"] = _file_meta(name, parsed, 0)
+    return report
+
+
+def _build_report(
+    trades: list[dict],
+    types: dict[str, str] | None,
+    losses: dict[str, float] | None,
+) -> dict:
     overrides = {k: v for k, v in (types or {}).items() if v in _TYPE_LABELS}
     report = _calculate(trades, overrides, _opening_losses(losses))
-    name = (filename or "negociações").replace("\\", "/").rsplit("/", 1)[-1][:120]
-    report["file"] = {
+    report["sicalc"] = SICALC_URL
+    return report
+
+
+def _file_meta(name: str, trades: list[dict], skipped: int) -> dict:
+    return {
         "name": name,
         "rows": len(trades),
         "buys": sum(1 for t in trades if t["side"] == "compra"),
@@ -104,9 +153,64 @@ def analyze(
         "first": trades[0]["date"].isoformat(),
         "last": trades[-1]["date"].isoformat(),
     }
-    report["warnings"] = warnings + report["warnings"]
-    report["sicalc"] = SICALC_URL
-    return report
+
+
+def _trade_dict(trade: dict) -> dict:
+    return {
+        "date": trade["date"].isoformat(),
+        "side": trade["side"],
+        "ticker": trade["ticker"],
+        "qty": trade["qty"],
+        "price": trade["price"],
+        "market": trade["market"],
+        "broker": trade["broker"],
+    }
+
+
+def _json_trades(raw) -> list[dict]:
+    """Valida as negociações vindas do navegador e as ordena por data."""
+    if not isinstance(raw, list):
+        raise IRFileError("lista de negociações inválida")
+    out: list[dict] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise IRFileError(f"negociação {index + 1} inválida")
+        when = _parse_date(str(item.get("date") or ""))
+        side = _norm(item.get("side"))
+        market = str(item.get("market") or "")
+        ticker = _parse_ticker(str(item.get("ticker") or ""), market)
+        qty = _json_number(item.get("qty"))
+        price = _json_number(item.get("price"))
+        if (
+            when is None
+            or side not in ("compra", "venda")
+            or not ticker
+            or qty is None
+            or qty <= 0
+            or price is None
+            or price < 0
+        ):
+            raise IRFileError(f"negociação {index + 1} inválida")
+        out.append({
+            "date": when,
+            "side": side,
+            "ticker": ticker,
+            "qty": qty,
+            "price": price,
+            "market": market,
+            "broker": str(item.get("broker") or "").upper(),
+            "index": index,
+        })
+    out.sort(key=lambda trade: (trade["date"], trade["index"]))
+    return out
+
+
+def _json_number(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 _TYPE_LABELS = {

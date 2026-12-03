@@ -10,7 +10,7 @@ const brl = (v) => "R$ " + nf(v);
 const axisNum = (v) =>
   Number(v).toLocaleString("pt-BR", { maximumFractionDigits: Math.abs(v) >= 1000 ? 0 : Math.abs(v) >= 0.1 ? 2 : 4 });
 
-const CLASS_LABEL = { acao: "Ação", etf: "ETF", crypto: "Cripto", moeda: "Moeda", cash: "Caixa" };
+const CLASS_LABEL = { acao: "Ação", etf: "ETF", fii: "FII", crypto: "Cripto", moeda: "Moeda", cash: "Caixa" };
 const FNG_LABEL = {
   "Extreme Fear": "medo extremo",
   Fear: "medo",
@@ -28,7 +28,7 @@ const SCAN_RETURNS = [
   ["ret_30d", "30D"],
 ];
 const VIEWS = ["home", "carteira", "binance", "ativos", "scanner", "ir", "ia", "dados"];
-const POS_CLASSES = ["acao", "etf", "crypto", "cash"];
+const POS_CLASSES = ["acao", "etf", "fii", "crypto", "cash"];
 const POS_CURRENCIES = ["BRL", "USDT"];
 const POS_STORAGE = "stonks.portfolio.v1";
 const PROFILE_STORAGE = "stonks.profile.v1";
@@ -121,9 +121,16 @@ const ACTION_META = {
   esperar: { label: "Esperar", cls: "neutral" },
 };
 const CHART_STORAGE = "stonks.chart.v1";
+const HLINE_STORAGE = "stonks.hlines.v1";
+// Divisor do zoom vertical e do horizontal: maior = menos sensível.
+const SCALE_SENSITIVITY_MIN = 160;
+const SCALE_SENSITIVITY_MAX = 960;
 const HISTORY_STORAGE = "stonks.history.v1";
+// Aportes e retiradas ficam fora da variação do patrimônio (valor com sinal).
+const FLOWS_STORAGE = "stonks.flows.v1";
 const IR_TYPES_STORAGE = "stonks.ir.tipos.v1";
 const IR_LOSSES_STORAGE = "stonks.ir.prejuizos.v1";
+const TRADES_STORAGE = "stonks.negociacoes.v1";
 const IR_MAX_BYTES = 8_000_000;
 const IR_TYPES = [
   ["acao", "Ação"],
@@ -133,6 +140,10 @@ const IR_TYPES = [
   ["bdr", "BDR"],
   ["fii", "FII"],
 ];
+// Classe da carteira (aba Dados) a partir do tipo fiscal do IR.
+const IR_CLASS = {
+  acao: "acao", unit: "acao", etf: "etf", etf_rf: "etf", bdr: "acao", fii: "fii",
+};
 
 const state = {
   data: null,
@@ -149,8 +160,10 @@ const state = {
   chartHeight: null,
   showAvgPrice: true,
   showLegend: false,
+  scaleSensitivity: 40,
   indicatorsOpen: true,
   indicators: {
+    volume: true,
     sma20: false, sma50: true, sma200: true,
     ema9: false, ema21: true, ema50: false, ema200: false,
     vwap: false, supertrend: false, psar: false,
@@ -174,6 +187,7 @@ const state = {
     busy: false,
     error: "",
     available: true,
+    mode: null,
     filename: "",
     payload: "",
     types: {},
@@ -192,8 +206,14 @@ const chartZoomMemory = new Map();
 // Régua do Shift + arrastar: o controller evita empilhar listeners a cada render.
 let chartMeasureAbort = null;
 let chartClearMeasure = null;
+// Linhas horizontais (Ctrl + H): arrastáveis e salvas por ativo no navegador.
+let chartHLinesAbort = null;
+let chartAddHLine = null;
+let chartPointerY = null;
 let breakdownChart = null;
 let historyChart = null;
+// Painel de aportes/retiradas fica aberto entre renders (troca de tema, recálculo).
+let historyFlowsOpen = false;
 let binanceChart = null;
 let iaChart = null;
 let scanCount = 0;
@@ -509,22 +529,156 @@ function recordHistory(d) {
   }
 }
 
+/* Variações por janela contra o último registro até N dias atrás; sem registro na
+   janela, o período não aparece. Aportes e retiradas do intervalo saem da conta:
+   dinheiro que entra ou sai não é ganho nem perda. */
+function historyChanges(series, flows) {
+  const dayMs = 86_400_000;
+  const time = (p) => Date.parse(`${p.date}T00:00:00Z`);
+  const last = series[series.length - 1];
+  const change = (ref) => {
+    const flow = flows.reduce(
+      (sum, f) => (f.date > ref.date && f.date <= last.date ? sum + f.amount : sum), 0);
+    const delta = last.value - ref.value - flow;
+    return {
+      delta,
+      pct: ref.value > 0 ? (delta / ref.value) * 100 : null,
+      flow,
+      refDate: ref.date,
+    };
+  };
+  const rows = [];
+  for (const [days, label] of [[1, "1 dia"], [7, "7 dias"], [30, "30 dias"], [90, "90 dias"], [365, "1 ano"]]) {
+    const target = time(last) - days * dayMs;
+    let ref = null;
+    for (let i = series.length - 2; i >= 0; i--) {
+      if (time(series[i]) <= target) { ref = series[i]; break; }
+    }
+    if (ref) rows.push({ label, ...change(ref) });
+  }
+  const first = series[0];
+  if (!rows.some((r) => r.refDate === first.date)) rows.push({ label: "Desde o início", ...change(first) });
+  return rows;
+}
+
+function historyFlows() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(FLOWS_STORAGE) || "[]");
+    if (!Array.isArray(stored)) return [];
+    return stored
+      .map((f) => ({ id: String(f?.id ?? ""), date: String(f?.date ?? ""), amount: Number(f?.amount) }))
+      .filter((f) => /^\d{4}-\d{2}-\d{2}$/.test(f.date) && Number.isFinite(f.amount) && f.amount !== 0)
+      .sort((a, b) => a.date.localeCompare(b.date));
+  } catch {
+    return [];
+  }
+}
+
+function saveHistoryFlows(flows) {
+  try {
+    localStorage.setItem(FLOWS_STORAGE, JSON.stringify(flows));
+  } catch {
+    /* sem localStorage os lançamentos não persistem */
+  }
+}
+
+function historyStats(series, flows) {
+  return historyChanges(series, flows).map((r) => {
+    const ref = r.refDate.split("-").reverse().join("/");
+    const movement = r.flow < 0
+      ? ` Retirada de ${brl(Math.abs(r.flow))} no período não entra na variação.`
+      : r.flow > 0
+        ? ` Aporte de ${brl(r.flow)} no período não entra na variação.`
+        : "";
+    const help = `Variação do patrimônio em relação a ${ref}.${movement}`;
+    const value = `${signedBrl(r.delta)}${r.pct === null ? "" : `<span class="dim"> ${pct(r.pct)}</span>`}`;
+    return statTile(r.label, value, signCls(r.delta), help);
+  }).join("");
+}
+
+function historyFlowsHtml(flows) {
+  const today = new Date().toISOString().slice(0, 10);
+  const rows = flows.slice().reverse().map((f) => `
+    <div class="flow-row">
+      <span class="flow-date">${f.date.split("-").reverse().join("/")}</span>
+      <span class="flow-kind ${signCls(f.amount)}">${f.amount > 0 ? "Aporte" : "Retirada"}</span>
+      <b class="${signCls(f.amount)}">${signedBrl(f.amount)}</b>
+      <button class="icon-btn" data-flow-remove="${esc(f.id)}" aria-label="Remover lançamento" title="Remover">✕</button>
+    </div>`).join("");
+  return `
+    <div class="history-flows" ${historyFlowsOpen ? "" : "hidden"}>
+      <form class="flow-form" data-flow-form>
+        <input class="cell" type="date" name="date" value="${today}" max="${today}" aria-label="Data do lançamento">
+        <select class="cell" name="kind" aria-label="Tipo de lançamento">
+          <option value="retirada">Retirada</option>
+          <option value="aporte">Aporte</option>
+        </select>
+        <input class="cell num" type="number" name="amount" step="0.01" min="0.01" required inputmode="decimal" placeholder="Valor" aria-label="Valor em reais">
+        <button class="btn primary" type="submit">Lançar</button>
+      </form>
+      ${rows ? `<div class="flow-list">${rows}</div>` : ""}
+      <p class="hint">A linha do gráfico mostra o patrimônio real; aportes e retiradas ficam fora da variação.</p>
+    </div>`;
+}
+
+function bindHistoryFlows(el) {
+  el.querySelector("[data-flows-toggle]")?.addEventListener("click", () => {
+    historyFlowsOpen = !historyFlowsOpen;
+    renderPortfolioHistory();
+  });
+  el.querySelector("[data-flow-form]")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const amount = Number(form.amount.value);
+    if (!form.date.value || !(amount > 0)) return;
+    const flows = historyFlows();
+    flows.push({
+      id: `${form.date.value}-${Date.now().toString(36)}`,
+      date: form.date.value,
+      amount: form.kind.value === "aporte" ? amount : -amount,
+    });
+    saveHistoryFlows(flows.sort((a, b) => a.date.localeCompare(b.date)));
+    historyFlowsOpen = true;
+    renderPortfolioHistory();
+  });
+  el.querySelectorAll("[data-flow-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      saveHistoryFlows(historyFlows().filter((f) => f.id !== btn.dataset.flowRemove));
+      renderPortfolioHistory();
+    });
+  });
+}
+
 function renderPortfolioHistory() {
   const el = $("#portfolio-history");
   if (!el || !state.data) return;
   const series = historySeries();
+  const flows = historyFlows();
   const title = `
     <div class="panel-title">
-      <h2>Evolução do patrimônio ${tip("Um ponto por dia, salvo neste navegador a cada abertura do painel.")}</h2>
+      <h2>Evolução do patrimônio ${tip("Um ponto por dia, salvo neste navegador a cada abertura do painel. Aportes e retiradas não contam como variação.")}</h2>
+      <button class="btn flow-toggle" data-flows-toggle aria-expanded="${historyFlowsOpen}">
+        Aportes e retiradas${flows.length ? ` · ${flows.length}` : ""}
+      </button>
     </div>`;
   if (series.length < 2) {
-    el.innerHTML = `${title}<p class="hint">O histórico começa hoje: o gráfico aparece a partir do segundo dia de uso.</p>`;
+    el.innerHTML = `${title}<p class="hint">O histórico começa hoje: o gráfico aparece a partir do segundo dia de uso.</p>${historyFlowsHtml(flows)}`;
+    bindHistoryFlows(el);
     return;
   }
-  el.innerHTML = `${title}<div id="history-chart" class="history-chart"></div>`;
+  el.innerHTML = `${title}<div id="history-chart" class="history-chart"></div>`
+    + `<div class="history-stats">${historyStats(series, flows)}</div>${historyFlowsHtml(flows)}`;
+  bindHistoryFlows(el);
 
   const draw = () => {
     const tc = chartColors();
+    const values = series.map((p) => p.value);
+    const span = Math.max(...values) - Math.min(...values);
+    // Sempre em milhares ("R$ 25,4k"); faixas muito estreitas pedem duas casas.
+    const yLabel = (v) => {
+      if (v < 1000) return "R$ " + nf(v, 0);
+      return "R$ " + nf(v / 1000, span < 1000 ? 2 : 1) + "k";
+    };
     historyChart?.dispose();
     historyChart = echarts.init($("#history-chart"));
     historyChart.setOption({
@@ -539,8 +693,14 @@ function renderPortfolioHistory() {
         textStyle: { color: tc.text, fontSize: 11.5, fontFamily: "inherit" },
         formatter: (points) => {
           const p = points[0];
-          const day = series[p.dataIndex].date.split("-").reverse().join("/");
-          return `<b>${day}</b><br/>${brl(p.value)}`;
+          const point = series[p.dataIndex];
+          const day = point.date.split("-").reverse().join("/");
+          const dayFlows = flows
+            .filter((f) => f.date === point.date)
+            .map((f) => `${f.amount > 0 ? "Aporte" : "Retirada"} ${brl(Math.abs(f.amount))}`)
+            .join("<br/>");
+          const note = dayFlows ? `<br/><span style="color:${tc.muted}">${dayFlows}</span>` : "";
+          return `<b>${day}</b><br/>${brl(p.value)}${note}`;
         },
       },
       xAxis: {
@@ -558,7 +718,7 @@ function renderPortfolioHistory() {
         axisLabel: {
           color: tc.muted,
           fontSize: 10.5,
-          formatter: (v) => (v >= 1000 ? "R$ " + nf(v / 1000, 0) + "k" : "R$ " + nf(v, 0)),
+          formatter: yLabel,
         },
       },
       series: [{
@@ -925,6 +1085,7 @@ function renderAssetHead(a) {
 /* ---------- ativos: indicadores do gráfico ---------- */
 
 const INDICATORS = [
+  { key: "volume", label: "Volume", color: "#64748b" },
   { key: "sma20", label: "SMA 20", color: "#38bdf8" },
   { key: "sma50", label: "SMA 50", color: "#7dd3fc" },
   { key: "sma200", label: "SMA 200", color: "#a78bfa" },
@@ -1175,11 +1336,28 @@ function renderIndicatorToggles() {
   }).join("");
 }
 
+function scaleDivisor() {
+  const raw = Number.isFinite(state.scaleSensitivity) ? state.scaleSensitivity : 40;
+  const level = Math.max(0, Math.min(100, raw));
+  return SCALE_SENSITIVITY_MAX - level * ((SCALE_SENSITIVITY_MAX - SCALE_SENSITIVITY_MIN) / 100);
+}
+
+function scaleSensitivityLabel() {
+  const divisor = scaleDivisor();
+  if (divisor >= 560) return "Baixa";
+  if (divisor >= 320) return "Média";
+  return "Alta";
+}
+
 function renderChartConfig() {
   const avg = $("#cfg-avg-price");
   if (avg) avg.checked = state.showAvgPrice;
   const legend = $("#cfg-chart-legend");
   if (legend) legend.checked = state.showLegend;
+  const scale = $("#cfg-scale-sensitivity");
+  if (scale) scale.value = state.scaleSensitivity;
+  const scaleValue = $("#cfg-scale-value");
+  if (scaleValue) scaleValue.textContent = scaleSensitivityLabel();
 }
 
 function rerenderChart() {
@@ -1198,6 +1376,14 @@ function setLegendVisible(on) {
   saveChartPrefs();
   renderChartConfig();
   rerenderChart();
+}
+
+function setScaleSensitivity(value, persist = true) {
+  const next = Math.max(0, Math.min(100, Number(value)));
+  if (!Number.isFinite(next)) return;
+  state.scaleSensitivity = next;
+  if (persist) saveChartPrefs();
+  renderChartConfig();
 }
 
 function toggleChartConfig() {
@@ -1242,6 +1428,9 @@ function loadChartPrefs() {
     if (INTERVALS.includes(prefs.interval)) state.interval = prefs.interval;
     if (typeof prefs.avgPrice === "boolean") state.showAvgPrice = prefs.avgPrice;
     if (typeof prefs.legend === "boolean") state.showLegend = prefs.legend;
+    if (Number.isFinite(prefs.scaleSensitivity)) {
+      state.scaleSensitivity = Math.max(0, Math.min(100, prefs.scaleSensitivity));
+    }
     if (typeof prefs.indicatorsOpen === "boolean") state.indicatorsOpen = prefs.indicatorsOpen;
     if (prefs.indicators && typeof prefs.indicators === "object") {
       INDICATORS.forEach((ind) => {
@@ -1260,6 +1449,7 @@ function saveChartPrefs() {
       interval: state.interval,
       avgPrice: state.showAvgPrice,
       legend: state.showLegend,
+      scaleSensitivity: state.scaleSensitivity,
       indicatorsOpen: state.indicatorsOpen,
       indicators: state.indicators,
     }));
@@ -1317,10 +1507,16 @@ function visiblePriceExtent() {
 // Área do preço: arrastar move a janela vertical; arrastar o eixo escala.
 function bindPriceScale(el, startPct, endPct) {
   const zr = chartInstance.getZr();
+  const gridRect = () => chartInstance.getModel().getComponent("grid", 0).coordinateSystem.getRect();
+  // O eixo ocupa todo o gutter à direita do plot, inclusive rótulos e a pílula do PM.
+  const onAxis = (e) => {
+    const grid = gridRect();
+    return e.offsetX > grid.x + grid.width;
+  };
   let drag = null;
   zr.on("mousedown", (e) => {
-    const grid = chartInstance.getModel().getComponent("grid", 0).coordinateSystem.getRect();
-    const inAxis = e.offsetX >= chartInstance.getWidth() - 62;
+    const grid = gridRect();
+    const inAxis = onAxis(e);
     const inPlot =
       e.offsetX >= grid.x &&
       e.offsetX <= grid.x + grid.width &&
@@ -1345,7 +1541,7 @@ function bindPriceScale(el, startPct, endPct) {
     const span = drag.max - drag.min;
     if (!span) return;
     if (drag.scale) {
-      const factor = Math.exp((e.offsetY - drag.y) / 160);
+      const factor = Math.exp((e.offsetY - drag.y) / scaleDivisor());
       const center = (drag.min + drag.max) / 2;
       const next = span * factor;
       chartInstance.setOption(
@@ -1364,11 +1560,241 @@ function bindPriceScale(el, startPct, endPct) {
   };
   zr.on("mouseup", stop);
   zr.on("globalout", stop);
-  zr.on("dblclick", () => {
+  zr.on("dblclick", (e) => {
+    // Duplo clique no eixo: refaz só a escala vertical, sem mexer no X atual.
+    if (onAxis(e)) {
+      chartInstance.setOption({ yAxis: [{ min: null, max: null }] });
+      return;
+    }
     if (chartZoomKey) chartZoomMemory.delete(chartZoomKey);
     chartInstance.setOption({ yAxis: [{ min: null, max: null }] });
     chartInstance.dispatchAction({ type: "dataZoom", start: startPct, end: endPct });
   });
+}
+
+// Zoom horizontal com a roda, usando a mesma sensibilidade da escala vertical.
+function bindHorizontalZoom() {
+  const zr = chartInstance.getZr();
+  zr.on("mousewheel", (e) => {
+    const grid = chartInstance.getModel().getComponent("grid", 0).coordinateSystem.getRect();
+    if (e.offsetX < grid.x || e.offsetX > grid.x + grid.width) return;
+    const dz = chartInstance.getOption().dataZoom?.[0];
+    if (!dz || !Number.isFinite(dz.start) || !Number.isFinite(dz.end)) return;
+    const ev = e.event;
+    const raw = Number(ev?.deltaY) || 0;
+    if (!raw) return;
+    const delta = raw * (ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? grid.height : 1);
+    ev.preventDefault?.();
+    const span = dz.end - dz.start;
+    const anchor = Math.max(0, Math.min(1, (e.offsetX - grid.x) / grid.width));
+    const nextSpan = Math.max(0.5, Math.min(100, span * Math.exp(delta / scaleDivisor())));
+    let nextStart = dz.start + span * anchor - nextSpan * anchor;
+    let nextEnd = nextStart + nextSpan;
+    if (nextStart < 0) {
+      nextEnd -= nextStart;
+      nextStart = 0;
+    }
+    if (nextEnd > 100) {
+      nextStart -= nextEnd - 100;
+      nextEnd = 100;
+    }
+    chartInstance.dispatchAction({ type: "dataZoom", start: nextStart, end: nextEnd });
+  });
+}
+
+const HLINE_COLORS = ["#3b82f6", "#facc15", "#ef4444", "#22c55e", "#a78bfa"];
+const HLINE_DEFAULT = HLINE_COLORS[0];
+
+function loadHLines(ticker) {
+  try {
+    const all = JSON.parse(localStorage.getItem(HLINE_STORAGE) || "{}");
+    const list = all && Array.isArray(all[ticker]) ? all[ticker] : [];
+    return list
+      .filter((l) => l && Number.isFinite(l.price))
+      .map((l) => ({
+        id: l.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        price: l.price,
+        color: typeof l.color === "string" ? l.color : HLINE_DEFAULT,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function saveHLines(ticker, list) {
+  try {
+    const all = JSON.parse(localStorage.getItem(HLINE_STORAGE) || "{}");
+    const data = all && typeof all === "object" && !Array.isArray(all) ? all : {};
+    data[ticker] = list.map(({ id, price, color }) => ({ id, price, color }));
+    localStorage.setItem(HLINE_STORAGE, JSON.stringify(data));
+  } catch {
+    /* modo privado pode bloquear o localStorage */
+  }
+}
+
+// Linhas horizontais: Ctrl + H cria no preço do cursor; clicar abre a edição
+// (cor e remover) e arrastar move a linha.
+function bindHLines(el, ticker, fallbackPrice) {
+  chartHLinesAbort?.abort();
+  const abort = new AbortController();
+  chartHLinesAbort = abort;
+  chartPointerY = null;
+
+  const layer = document.createElement("div");
+  layer.className = "chart-hlines";
+  el.appendChild(layer);
+  const menu = document.createElement("div");
+  menu.className = "chart-hline-menu";
+  menu.hidden = true;
+  menu.innerHTML = `<span class="hm-label">Linha</span>`
+    + HLINE_COLORS.map((c) => `<button type="button" class="hm-color" data-color="${c}" style="--c:${c}" aria-label="Mudar a cor da linha"></button>`).join("")
+    + `<button type="button" class="hm-remove" data-remove>Remover</button>`;
+  layer.appendChild(menu);
+
+  let lines = loadHLines(ticker);
+  let activeId = null;
+  const gridRect = () => chartInstance.getModel().getComponent("grid", 0).coordinateSystem.getRect();
+  const priceAtOffsetY = (offsetY) => {
+    const g = gridRect();
+    const y = Math.max(g.y, Math.min(g.y + g.height, offsetY));
+    let p = chartInstance.convertFromPixel({ yAxisIndex: 0 }, y);
+    if (Array.isArray(p)) p = p[0];
+    return Number.isFinite(p) ? p : null;
+  };
+
+  const closeMenu = () => {
+    menu.hidden = true;
+    activeId = null;
+  };
+
+  const positionMenu = (item) => {
+    const g = gridRect();
+    const y = parseFloat(item.el.style.top);
+    menu.hidden = false;
+    menu.style.left = `${g.x + 10}px`;
+    menu.style.top = `${Math.max(g.y + 2, Math.min(y - 42, g.y + g.height - 40))}px`;
+  };
+
+  const layout = () => {
+    if (!chartInstance) return;
+    const g = gridRect();
+    for (const item of lines) {
+      if (!item.el) continue;
+      const y = chartInstance.convertToPixel({ yAxisIndex: 0 }, item.price);
+      const visible = Number.isFinite(y) && y >= g.y - 2 && y <= g.y + g.height + 2;
+      item.el.hidden = !visible;
+      if (!visible) continue;
+      item.el.style.left = `${g.x}px`;
+      item.el.style.width = `${g.width}px`;
+      item.el.style.top = `${y}px`;
+      item.el.style.setProperty("--hl", item.color);
+      item.label.textContent = axisNum(item.price);
+    }
+    if (activeId) {
+      const item = lines.find((l) => l.id === activeId);
+      if (item && !item.el.hidden) positionMenu(item);
+      else closeMenu();
+    }
+  };
+
+  const startDrag = (ev, item) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const startY = ev.clientY;
+    let moved = false;
+    const onMove = (e) => {
+      if (!moved && Math.abs(e.clientY - startY) < 3) return;
+      moved = true;
+      const p = priceAtOffsetY(e.clientY - el.getBoundingClientRect().top);
+      if (p == null) return;
+      item.price = p;
+      layout();
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (moved) {
+        saveHLines(ticker, lines);
+        return;
+      }
+      activeId = item.id;
+      menu.querySelector(".hm-label").textContent = `Linha ${axisNum(item.price)}`;
+      menu.querySelectorAll(".hm-color").forEach((b) => {
+        b.classList.toggle("active", b.dataset.color === item.color);
+      });
+      positionMenu(item);
+    };
+    window.addEventListener("mousemove", onMove, { signal: abort.signal });
+    window.addEventListener("mouseup", onUp, { signal: abort.signal });
+  };
+
+  const render = () => {
+    layer.querySelectorAll(".chart-hline").forEach((n) => n.remove());
+    for (const item of lines) {
+      const line = document.createElement("div");
+      line.className = "chart-hline";
+      line.dataset.id = item.id;
+      line.title = "Arraste para mover · clique para editar";
+      const label = document.createElement("span");
+      label.className = "chart-hline-label";
+      line.appendChild(label);
+      line.addEventListener("mousedown", (ev) => startDrag(ev, item), { signal: abort.signal });
+      layer.appendChild(line);
+      item.el = line;
+      item.label = label;
+    }
+    layout();
+  };
+
+  menu.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button");
+    const item = lines.find((l) => l.id === activeId);
+    if (!btn || !item) return;
+    if (btn.dataset.remove != null) {
+      lines = lines.filter((l) => l !== item);
+    } else if (btn.dataset.color) {
+      item.color = btn.dataset.color;
+    } else {
+      return;
+    }
+    closeMenu();
+    saveHLines(ticker, lines);
+    render();
+  }, { signal: abort.signal });
+
+  document.addEventListener("mousedown", (ev) => {
+    if (menu.hidden || menu.contains(ev.target)) return;
+    closeMenu();
+  }, { capture: true, signal: abort.signal });
+
+  el.addEventListener("mousemove", (ev) => {
+    chartPointerY = ev.clientY - el.getBoundingClientRect().top;
+  }, { signal: abort.signal });
+  el.addEventListener("mouseleave", () => { chartPointerY = null; }, { signal: abort.signal });
+
+  chartAddHLine = () => {
+    const g = gridRect();
+    let price = null;
+    if (chartPointerY != null && chartPointerY >= g.y && chartPointerY <= g.y + g.height) {
+      price = priceAtOffsetY(chartPointerY);
+    }
+    if (price == null) price = fallbackPrice;
+    if (!Number.isFinite(price)) return false;
+    closeMenu();
+    lines.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      price,
+      color: HLINE_DEFAULT,
+    });
+    saveHLines(ticker, lines);
+    render();
+    return true;
+  };
+
+  // Qualquer repintura (zoom, escala, resize) reposiciona as linhas.
+  chartInstance.on("finished", layout);
+  render();
 }
 
 /* Um arquivo de velas por ativo: a aba Ativos baixa só o papel que está na tela. */
@@ -1841,11 +2267,13 @@ function renderAssetChart(a) {
     );
   }
 
-  series.push({
-    type: "bar", data: c.map((r) => Math.min(r[5], volCap)), xAxisIndex: 0, yAxisIndex: axisOf.volume,
-    barWidth: "55%", z: 1, silent: true,
-    itemStyle: { color: (p) => (c[p.dataIndex][4] >= c[p.dataIndex][1] ? `rgba(${tc.posRgb},.28)` : `rgba(${tc.negRgb},.28)`) },
-  });
+  if (ind.volume) {
+    series.push({
+      type: "bar", data: c.map((r) => Math.min(r[5], volCap)), xAxisIndex: 0, yAxisIndex: axisOf.volume,
+      barWidth: "55%", z: 1, silent: true,
+      itemStyle: { color: (p) => (c[p.dataIndex][4] >= c[p.dataIndex][1] ? `rgba(${tc.posRgb},.28)` : `rgba(${tc.negRgb},.28)`) },
+    });
+  }
 
   if (ind.macd) {
     const gi = gridOf.macd;
@@ -1969,7 +2397,7 @@ function renderAssetChart(a) {
       + `<span><span class="clg-key">Mn</span><span class="clg-val">${px(row[3])}</span></span>`
       + `<span><span class="clg-key">F</span><span class="clg-val">${px(row[4])}</span></span>`
       + `<span class="clg-chg ${chg >= 0 ? "pos" : "neg"}">${chg > 0 ? "+" : ""}${nf(chg, 2)}%</span>`
-      + `<span class="clg-dim">vol ${volText(row[5])}</span>`
+      + (ind.volume ? `<span class="clg-dim">vol ${volText(row[5])}</span>` : "")
       + (extra ? `<span class="clg-extra">${extra}</span>` : "");
   };
 
@@ -2030,14 +2458,23 @@ function renderAssetChart(a) {
             formatter: (v, idx) => (idx > last && v.length === 10 ? v.slice(8, 10) + "/" + v.slice(5, 7) : candleLabel(v, interval)),
           }
         : { show: false },
-      splitLine: { show: false },
+      // Grade vertical como no TradingView: linhas sutis alinhadas aos rótulos.
+      splitLine: { show: true, interval: "auto", lineStyle: { color: `rgba(${tc.tint},.06)` } },
     })),
     yAxis: yAxes,
-    dataZoom: [{ type: "inside", xAxisIndex: gridIndices, start: startPct, end: endPct }],
+    dataZoom: [{
+      type: "inside",
+      xAxisIndex: gridIndices,
+      start: startPct,
+      end: endPct,
+      zoomOnMouseWheel: false,
+    }],
     series,
   });
 
   bindPriceScale(el, startPct, endPct);
+  bindHorizontalZoom();
+  bindHLines(el, a.ticker, lastClose);
 
   // Legenda fixa: opcional (config do gráfico), segue a vela sob o cursor.
   if (legendEl) {
@@ -2080,7 +2517,8 @@ function renderAssetChart(a) {
     const offsetX = clientX - el.getBoundingClientRect().left;
     let i = chartInstance.convertFromPixel({ xAxisIndex: 0 }, offsetX);
     if (Array.isArray(i)) i = i[0];
-    return Number.isFinite(i) ? Math.max(0, Math.min(last, Math.round(i))) : null;
+    // O limite é a janela inteira (inclusive projeções e o espaço à frente).
+    return Number.isFinite(i) ? Math.max(0, Math.min(x.length - 1, Math.round(i))) : null;
   };
   // A variação vem da posição vertical do cursor, não do fechamento do candle.
   const priceAt = (clientY) => {
@@ -2806,6 +3244,65 @@ function saveLocalRows(rows) {
   }
 }
 
+function localTrades() {
+  try {
+    const raw = localStorage.getItem(TRADES_STORAGE);
+    const body = raw ? JSON.parse(raw) : null;
+    const trades = Array.isArray(body) ? body : body?.trades;
+    return Array.isArray(trades) ? trades : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalTrades(trades) {
+  try {
+    localStorage.setItem(TRADES_STORAGE, JSON.stringify({
+      version: 1,
+      updated_at: new Date().toISOString(),
+      trades,
+    }));
+  } catch {
+    /* sem localStorage as negociações valem só para esta sessão */
+  }
+}
+
+function tradeKey(trade) {
+  return [
+    trade.date, trade.side, trade.ticker,
+    Number(trade.qty), Number(trade.price), trade.market || "", trade.broker || "",
+  ].join("|");
+}
+
+/* Um novo import só acrescenta ocorrências que ainda não existem: um export
+   sobreposto não duplica, mas duas operações idênticas no mesmo dia continuam
+   valendo duas. */
+function mergeTrades(existing, incoming) {
+  const counts = new Map();
+  existing.forEach((trade) => {
+    const key = tradeKey(trade);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  const added = [];
+  const seen = new Map();
+  incoming.forEach((trade) => {
+    const key = tradeKey(trade);
+    const occurrence = (seen.get(key) || 0) + 1;
+    seen.set(key, occurrence);
+    if (occurrence > (counts.get(key) || 0)) added.push(trade);
+  });
+  const trades = [...existing, ...added].sort((a, b) =>
+    String(a.date).localeCompare(String(b.date))
+    || String(a.ticker).localeCompare(String(b.ticker)));
+  return { trades, added };
+}
+
+function tradeRange(trades) {
+  if (!trades.length) return "";
+  const dates = trades.map((trade) => String(trade.date)).sort();
+  return `${irDate(dates[0])} a ${irDate(dates[dates.length - 1])}`;
+}
+
 function localProfile() {
   try {
     const value = localStorage.getItem(PROFILE_STORAGE);
@@ -2910,10 +3407,33 @@ function updateDataStatus() {
   el.textContent = s.message || count + " · " + stateMsg;
 }
 
+function dataTradesPanelHtml() {
+  const s = state.dados;
+  if (!s.available) return "";
+  const stored = localTrades();
+  return tradeImportPanel({
+    scope: "data",
+    stored,
+    busy: s.busy,
+    title: "Importar negociações",
+    hint: ".xlsx ou .csv exportado pela B3",
+    note: stored.length
+      ? " As posições abaixo são calculadas a partir dessas negociações."
+      : " Importe para preencher a carteira e reaproveitar o histórico na aba IR.",
+    extra: stored.length
+      ? `<div class="data-trades-line">
+          <span class="hint">Essas negociações também são reaproveitadas na aba IR.</span>
+          <button class="btn" data-trades-clear>Limpar negociações</button>
+        </div>`
+      : "",
+  });
+}
+
 function renderData() {
   const s = state.dados;
   const canSave = s.available && !s.busy;
 
+  $("#data-trades-panel").innerHTML = dataTradesPanelHtml();
   $("#data-editor").innerHTML = `
     <div class="panel-title">
       <h2>Posições da carteira</h2>
@@ -3093,6 +3613,111 @@ async function importData(file) {
   } catch (err) {
     s.error = "importação falhou: " + err.message;
   }
+  renderData();
+}
+
+async function postTradesFile(file) {
+  const payload = await fileToBase64(file);
+  const resp = await fetch("/api/trades", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filename: file.name, data: payload }),
+  });
+  const out = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(out.error || `HTTP ${resp.status}`);
+  return out;
+}
+
+/* Posições atuais a partir do relatório: ativos com quantidade zerada saem, e as
+   linhas sem negociação (cripto, caixa) são preservadas. */
+function rowsFromTrades(report, existing) {
+  const traded = new Set();
+  const rows = [];
+  for (const asset of report.assets || []) {
+    traded.add(asset.ticker);
+    if (!(Number(asset.qty) > 1e-9)) continue;
+    rows.push({
+      ticker: asset.ticker,
+      class: IR_CLASS[asset.type] || "acao",
+      qty: Number(asset.qty),
+      avg_price: Number(asset.avg_price),
+      currency: "BRL",
+    });
+  }
+  const keep = existing.filter((row) => !traded.has(String(row.ticker || "").toUpperCase()));
+  return [...rows, ...keep];
+}
+
+async function importTrades(file) {
+  const s = state.dados;
+  if (!file || s.busy || !s.available) return;
+  if (file.size > IR_MAX_BYTES) {
+    s.error = `Arquivo de ${nf(file.size / 1_000_000, 1)} MB. O limite é 8 MB.`;
+    return renderData();
+  }
+  s.busy = true;
+  s.error = "";
+  s.message = "";
+  renderData();
+  try {
+    const out = await postTradesFile(file);
+    const incoming = Array.isArray(out.trades) ? out.trades : [];
+    if (!incoming.length) throw new Error("nenhuma negociação encontrada no arquivo");
+    const { trades, added } = mergeTrades(localTrades(), incoming);
+    const report = await requestIr({ trades, types: state.ir.types, losses: state.ir.losses });
+    saveLocalTrades(trades);
+    renderedViews.delete("ir");
+    // Numa carteira ainda de exemplo, o import substitui as linhas fictícias;
+    // numa carteira já salva, preserva ativos sem negociação (cripto, caixa).
+    const base = s.local || s.dirty ? s.rows : [];
+    s.rows = rowsFromTrades(report, base);
+    s.dirty = true;
+    const ignored = out.skipped ? ` · ${out.skipped} linha(s) ignorada(s)` : "";
+    s.message = added.length
+      ? `${added.length} nova(s) negociação(ões) de ${incoming.length} no arquivo${ignored} — confira e salve`
+      : `nenhuma negociação nova: as ${incoming.length} do arquivo já estavam salvas${ignored}`;
+  } catch (err) {
+    s.error = "importação de negociações falhou: " + err.message;
+  } finally {
+    s.busy = false;
+    renderData();
+  }
+}
+
+async function applyStoredTrades() {
+  const s = state.dados;
+  const trades = localTrades();
+  if (!trades.length || s.busy || !s.available) return;
+  s.busy = true;
+  s.error = "";
+  s.message = "";
+  renderData();
+  try {
+    const report = await requestIr({ trades, types: state.ir.types, losses: state.ir.losses });
+    const base = s.local || s.dirty ? s.rows : [];
+    s.rows = rowsFromTrades(report, base);
+    s.dirty = true;
+    s.message = "posições recalculadas a partir das negociações salvas — confira e salve";
+  } catch (err) {
+    s.error = "falha ao aplicar as negociações salvas: " + err.message;
+  } finally {
+    s.busy = false;
+    renderData();
+  }
+}
+
+function clearLocalTrades() {
+  try {
+    localStorage.removeItem(TRADES_STORAGE);
+  } catch {
+    /* sem localStorage não há o que limpar */
+  }
+  if (state.ir.mode === "stored") {
+    state.ir.report = null;
+    state.ir.mode = null;
+  }
+  renderedViews.delete("ir");
+  state.dados.message = "negociações removidas deste navegador";
   renderData();
 }
 
@@ -3543,25 +4168,26 @@ function irStatusTag(month) {
   return `<span class="tag ${klass}">${label}</span>`;
 }
 
-async function postIr() {
-  const s = state.ir;
+async function requestIr(body) {
   const resp = await fetch("/api/ir", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      filename: s.filename,
-      data: s.payload,
-      types: s.types,
-      losses: s.losses,
-    }),
+    body: JSON.stringify(body),
   });
   const out = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    if (resp.status === 404 || resp.status === 405) s.available = false;
+    if (resp.status === 404 || resp.status === 405) state.ir.available = false;
     throw new Error(out.error || `HTTP ${resp.status}`);
   }
-  s.available = true;
+  state.ir.available = true;
   return out;
+}
+
+async function postIr() {
+  const s = state.ir;
+  return requestIr(s.mode === "stored"
+    ? { trades: localTrades(), types: s.types, losses: s.losses }
+    : { filename: s.filename, data: s.payload, types: s.types, losses: s.losses });
 }
 
 async function uploadIr(file) {
@@ -3573,6 +4199,7 @@ async function uploadIr(file) {
     s.busy = false;
     return renderIR();
   }
+  s.mode = "file";
   s.filename = file.name;
   s.error = "";
   s.report = null;
@@ -3594,9 +4221,36 @@ async function uploadIr(file) {
   }
 }
 
+async function loadStoredIr() {
+  const s = state.ir;
+  if (!localTrades().length) {
+    s.error = "Nenhuma negociação salva. Importe na aba Dados ou envie um arquivo.";
+    s.report = null;
+    return renderIR();
+  }
+  s.mode = "stored";
+  s.filename = "";
+  s.payload = "";
+  s.error = "";
+  s.report = null;
+  s.openAsset = null;
+  s.openMonth = null;
+  s.busy = true;
+  renderIR();
+  try {
+    s.report = await postIr();
+  } catch (err) {
+    s.error = err.message || "falha ao apurar as negociações salvas";
+  } finally {
+    s.busy = false;
+    renderIR();
+  }
+}
+
 async function rerunIr() {
   const s = state.ir;
-  if (!s.payload || s.busy) return;
+  const hasSource = s.mode === "stored" ? localTrades().length > 0 : Boolean(s.payload);
+  if (!hasSource || s.busy) return;
   s.busy = true;
   s.error = "";
   renderIR();
@@ -3613,6 +4267,7 @@ async function rerunIr() {
 function resetIr() {
   const s = state.ir;
   s.report = null;
+  s.mode = null;
   s.filename = "";
   s.payload = "";
   s.error = "";
@@ -3648,28 +4303,42 @@ function irRulesHtml() {
   </div>`;
 }
 
-function irUploadHtml() {
-  const s = state.ir;
-  return `<div class="panel ir-upload-panel${s.report ? " is-loaded" : ""}">
+function tradeImportPanel({ scope, stored, busy, loaded = false, title, hint, note = "", extra = "" }) {
+  const count = stored.length;
+  const sources = count
+    ? `<div class="ir-source-grid">
+        <button class="ir-source" data-trade-stored="${scope}" ${busy ? "disabled" : ""}>
+          <span class="ir-source-tag">dados salvos</span>
+          <b>Usar dados existentes</b>
+          <span>${count} ${count === 1 ? "negociação" : "negociações"} · ${tradeRange(stored)}</span>
+        </button>
+        <button class="ir-source" data-trade-pick="${scope}" ${busy ? "disabled" : ""}>
+          <span class="ir-source-tag">arquivo B3</span>
+          <b>Importar arquivo</b>
+          <span>.xlsx ou .csv · lido localmente</span>
+        </button>
+      </div>`
+    : `<div class="ir-drop" data-trade-pick="${scope}" role="button" tabindex="0"
+        aria-label="Escolher arquivo de negociações da B3">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/>
+          <path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/>
+        </svg>
+        <div>
+          <b>Arraste o arquivo aqui</b>
+          <span>ou <u>procure no computador</u></span>
+        </div>
+      </div>`;
+  return `<div class="panel ir-upload-panel${loaded ? " is-loaded" : ""}" data-trade-panel="${scope}">
     <div class="panel-title">
-      <h2>Importar negociações</h2>
-      <span class="hint">.xlsx ou .csv exportado pela B3</span>
+      <h2>${title}</h2>
+      <span class="hint">${hint}</span>
     </div>
-    <div class="ir-drop" id="ir-drop" role="button" tabindex="0"
-      aria-label="Escolher arquivo de negociações da B3">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-        <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/>
-        <path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/>
-      </svg>
-      <div>
-        <b>Arraste o arquivo aqui</b>
-        <span>ou <u>procure no computador</u></span>
-      </div>
-      <input id="ir-file" type="file" accept=".xlsx,.csv,text/csv" hidden>
-    </div>
+    ${sources}
+    <input data-trade-file="${scope}" type="file" accept=".xlsx,.csv,text/csv" hidden>
     <p class="ir-privacy">
       O arquivo é lido pelo seu servidor local (<code>uv run stonks serve</code>).
-      Nada é enviado para a internet.
+      Nada é enviado para a internet.${note}
     </p>
     <details class="ir-export">
       <summary>Como exportar da B3</summary>
@@ -3680,6 +4349,24 @@ function irUploadHtml() {
         Desdobramentos, grupamentos e bonificações ficam na aba <b>Movimentação</b> e não entram neste cálculo.
       </p>
     </details>
+    ${extra}
+  </div>`;
+}
+
+function irUploadHtml() {
+  const s = state.ir;
+  const stored = localTrades();
+  return tradeImportPanel({
+    scope: "ir",
+    stored,
+    busy: s.busy,
+    loaded: Boolean(s.report),
+    title: "Importar negociações",
+    hint: ".xlsx ou .csv exportado pela B3",
+    note: stored.length
+      ? " As negociações salvas são atualizadas na aba Dados."
+      : " Importe na aba Dados para reaproveitar o histórico aqui.",
+    extra: `
     <details class="ir-adjust" ${Object.values(s.losses).some(Boolean) ? "open" : ""}>
       <summary>Ajustes opcionais</summary>
       <div class="ir-adjust-grid">
@@ -3698,8 +4385,8 @@ function irUploadHtml() {
       </div>
       <p class="hint">Use se o arquivo começa depois de operações antigas. Informe só prejuízos ainda não compensados.</p>
     </details>
-    ${s.error ? `<div class="ir-error" role="alert">${esc(s.error)}</div>` : ""}
-  </div>`;
+    ${s.error ? `<div class="ir-error" role="alert">${esc(s.error)}</div>` : ""}`,
+  });
 }
 
 function irIntroHtml() {
@@ -3977,11 +4664,22 @@ function renderIR() {
   `;
 }
 
-function irAction(ev) {
-  if (ev.target.closest("#ir-drop")) {
-    $("#ir-file")?.click();
+function tradeImportAction(ev) {
+  const pick = ev.target.closest("[data-trade-pick]");
+  if (pick) {
+    document.querySelector(`[data-trade-file="${pick.dataset.tradePick}"]`)?.click();
     return true;
   }
+  const stored = ev.target.closest("[data-trade-stored]");
+  if (stored) {
+    if (stored.dataset.tradeStored === "ir") loadStoredIr();
+    else applyStoredTrades();
+    return true;
+  }
+  return false;
+}
+
+function irAction(ev) {
   if (ev.target.closest("[data-ir-rerun]")) {
     rerunIr();
     return true;
@@ -4124,6 +4822,7 @@ function bindEvents() {
     const tab = ev.target.closest(".tabs [data-view], .landing-cta[data-view]");
     if (tab) return setView(tab.dataset.view);
 
+    if (tradeImportAction(ev)) return;
     if (irAction(ev)) return;
 
     const chip = ev.target.closest("[data-chip]");
@@ -4191,6 +4890,7 @@ function bindEvents() {
     if (ev.target.closest("[data-data-save]")) return saveData();
     if (ev.target.closest("[data-data-export]")) return exportData();
     if (ev.target.closest("[data-data-import]")) return $("#data-import")?.click();
+    if (ev.target.closest("[data-trades-clear]")) return clearLocalTrades();
 
     const breakdown = ev.target.closest("[data-breakdown]");
     if (breakdown) {
@@ -4267,13 +4967,20 @@ function bindEvents() {
       input.focus();
       input.setSelectionRange(pos, pos);
     }
+    if (ev.target.id === "cfg-scale-sensitivity") {
+      return setScaleSensitivity(ev.target.value, false);
+    }
   });
 
   document.addEventListener("change", (ev) => {
-    if (ev.target.id === "ir-file") {
-      const file = ev.target.files?.[0];
-      ev.target.value = "";
-      if (file) uploadIr(file);
+    const tradeFile = ev.target.closest("[data-trade-file]");
+    if (tradeFile) {
+      const file = tradeFile.files?.[0];
+      tradeFile.value = "";
+      if (file) {
+        if (tradeFile.dataset.tradeFile === "ir") uploadIr(file);
+        else importTrades(file);
+      }
       return;
     }
     const irType = ev.target.closest("[data-ir-type]");
@@ -4300,6 +5007,7 @@ function bindEvents() {
     if (cell) return updateDataCell(cell);
     if (ev.target.id === "cfg-avg-price") return setAvgPriceVisible(ev.target.checked);
     if (ev.target.id === "cfg-chart-legend") return setLegendVisible(ev.target.checked);
+    if (ev.target.id === "cfg-scale-sensitivity") return setScaleSensitivity(ev.target.value);
     if (ev.target.id === "scan-200") {
       state.filter.above200 = ev.target.checked;
       renderScanner(state.data);
@@ -4319,7 +5027,7 @@ function bindEvents() {
   });
 
   document.addEventListener("dragover", (ev) => {
-    const zone = ev.target.closest("#ir-drop");
+    const zone = ev.target.closest("[data-trade-panel]");
     if (!zone) return;
     ev.preventDefault();
     ev.dataTransfer.dropEffect = "copy";
@@ -4327,17 +5035,19 @@ function bindEvents() {
   });
 
   document.addEventListener("dragleave", (ev) => {
-    const zone = ev.target.closest("#ir-drop");
+    const zone = ev.target.closest("[data-trade-panel]");
     if (zone && !zone.contains(ev.relatedTarget)) zone.classList.remove("over");
   });
 
   document.addEventListener("drop", (ev) => {
-    const zone = ev.target.closest("#ir-drop");
+    const zone = ev.target.closest("[data-trade-panel]");
     if (!zone) return;
     ev.preventDefault();
     zone.classList.remove("over");
     const file = ev.dataTransfer?.files?.[0];
-    if (file) uploadIr(file);
+    if (!file) return;
+    if (zone.dataset.tradePanel === "ir") uploadIr(file);
+    else importTrades(file);
   });
 
   window.addEventListener("resize", () => {
@@ -4381,9 +5091,19 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (ev) => {
-    if (ev.target.id === "ir-drop" && (ev.key === "Enter" || ev.key === " ")) {
+    // Ctrl + H: linha horizontal azul no preço do cursor (Ctrl, não Cmd).
+    if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === "h") {
+      const typing = ev.target.closest?.("input, textarea, select, [contenteditable='true']");
+      if (!typing && state.view === "ativos" && chartAddHLine) {
+        ev.preventDefault();
+        chartAddHLine();
+        return;
+      }
+    }
+    const pick = ev.target.closest("[data-trade-pick]");
+    if (pick && pick.tagName === "DIV" && (ev.key === "Enter" || ev.key === " ")) {
       ev.preventDefault();
-      return $("#ir-file")?.click();
+      return document.querySelector(`[data-trade-file="${pick.dataset.tradePick}"]`)?.click();
     }
     if (ev.target.id === "ia-asset-search") {
       if (ev.key === "ArrowDown") {
