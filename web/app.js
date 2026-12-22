@@ -5231,6 +5231,23 @@ function applyPayload(d) {
   renderShell(d);
 }
 
+/* Espera o primeiro paint (e o navegador ficar ocioso) antes de baixar o
+ * data.json na home. Em rotas profundas o fetch começa logo após o paint. */
+function waitForIdle() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    window.addEventListener("pointerdown", done, { once: true, passive: true });
+    window.addEventListener("keydown", done, { once: true });
+    if ("requestIdleCallback" in window) requestIdleCallback(done, { timeout: 900 });
+    else setTimeout(done, 60);
+  });
+}
+
 async function init() {
   const { view: routeView, asset: routeAsset } = parseRoute();
   // O script inline do index.html já aplicou o tema antes da primeira pintura;
@@ -5238,6 +5255,8 @@ async function init() {
   applyTheme(localTheme() || currentTheme(), false);
   // Ativa a aba da URL antes do fetch: o skeleton exibido é o da tela pedida.
   activateView(routeView);
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  if (routeView === "home" && !routeAsset) await waitForIdle();
   try {
     const resp = await fetch("data.json", { cache: "no-cache" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);

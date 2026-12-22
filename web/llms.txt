@@ -1,0 +1,26 @@
+# Stonks
+
+> A local-first portfolio dashboard for B3 stocks and crypto: positions, P&L, risk, scenarios, scanner and IR calculations in one static page.
+
+Stonks is a personal dashboard that runs locally. Python builds a single JSON payload (prices, indicators and portfolio analytics) and the static front end renders it with no login, no cloud account and no external calls from the browser in mock mode.
+
+## What it shows
+
+- Portfolio positions and P&L for B3 stocks and crypto, with allocation and exposure in BRL.
+- Risk metrics: annualized volatility over 252 trading days, maximum drawdown, 95% VaR for one day and HHI concentration.
+- Per-asset score from 0 to 100 combining trend, momentum, value and quality, plus a market regime indicator.
+- Return scenarios at P10/P50/P90 for 3, 7, 15, 30 and 90 days, explicitly historical rather than forecasts.
+- Scanner for 75 assets including Ibovespa stocks, ETFs, crypto and currencies.
+- Read-only Binance balances and Brazilian IR (income tax) calculations via the local server.
+
+## How it works
+
+Run `uv run stonks build` (mock data) or `uv run stonks build --live` to fetch public APIs, then `uv run stonks serve` to open the dashboard locally. The interface is plain HTML, CSS and JavaScript with vendored ECharts loaded only when a chart view is opened.
+
+## Links
+
+- [Live demo](https://ftuyama.github.io/stonks/): Static dashboard with mock data.
+- [Source code](https://github.com/ftuyama/stonks): Python generator, web front end and tests.
+- [Author](https://ftuyama.github.io/): Felipe Tuyama.
+
+Nothing here is investment advice.
